@@ -1330,7 +1330,7 @@ static __attribute__((noinline, optimize("Os"))) bool medium_menu_active(void)
     #if CONFIG_TAMANEST_BOARD_LCD154
     return false;
 #else
-    return s_medium_menu_shell;
+    return true; /* Keep the 256px menu layout without the optional shell artwork. */
 #endif
 }
 static inline bool sized_menu_active(void)
@@ -1343,7 +1343,7 @@ static inline bool sized_menu_active(void)
 }
 static __attribute__((noinline, optimize("Os"))) bool medium_shell_game(void)
 {
-    return medium_menu_active() && s_area == MEDIUM_VIEW;
+    return s_medium_menu_shell && medium_menu_active() && s_area == MEDIUM_VIEW;
 }
 /* A scanline has at most six intersections in either polygon. Cache them
  * in PSRAM once per shape, replacing repeated edge tests for every pixel. */
@@ -1443,7 +1443,7 @@ static __attribute__((noinline, optimize("Os"))) uint16_t medium_shell_pixel(int
 static __attribute__((noinline, optimize("Os"))) uint16_t medium_background(int x, int y)
 {
     if ((unsigned)x >= SCR_W || (unsigned)y >= SCR_H) return 0;
-
+    if (!s_medium_menu_shell) return s_theme_dark ? 0 : RGB565(226, 218, 220);
     return s_menu_shell_art ? s_menu_shell_art[y * SCR_W + x] : medium_shell_pixel(x, y);
 }
 static __attribute__((noinline, optimize("Os"))) void medium_menu_row(uint16_t *row, int y,
@@ -5575,8 +5575,13 @@ static uint8_t *load_rom_storage(const char *filepath, const char *filename, siz
             if (!blk) { fclose(f); rom_ram_free(); LOAD_FAIL("NOT ENOUGH MEMORY"); return NULL; }
             s_rom_ram[b] = blk;
             size_t n = fread(blk, 1, want, f);
+            if (n != want) {
+                fclose(f);
+                rom_ram_free();
+                LOAD_FAIL("ROM FILE INCOMPLETE");
+                return NULL;
+            }
             if (n < CHUNK) memset(blk + n, 0xFF, CHUNK - n);
-            if (n == 0) break;
             off += n;
             int pct = (int)(off * 100 / rom_size);
             if (pct / 2 != last_pct / 2) { last_pct = pct; draw_loading(pct); }
@@ -9157,6 +9162,9 @@ static bool game_start(const char *filename)
     s_load_err = NULL;
     if (tc_is_mix(s_emu) && !s_pg_on) {
         s_emu = NULL;
+        loading_anim_stop();
+        s_load_t0 = 0;
+        colour_workspace_release();
         show_error("M!X NEEDS PSRAM", s_loading_name);
         return false;
     }
@@ -9180,6 +9188,9 @@ static bool game_start(const char *filename)
         ESP_LOGE(TAG, "Failed to load ROM: %s (%s; PSRAM free %u KB, largest block %u KB)", path, s_load_err ? s_load_err : "?", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
                  (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
         s_emu = NULL;
+        loading_anim_stop();
+        s_load_t0 = 0;
+        colour_workspace_release();
         show_error("CANNOT LOAD ROM", s_loading_name);
         return false;
     }
@@ -11542,7 +11553,7 @@ static void brightness_load_apply(void)
         if (nvs_get_i32(nvs, "clsoffs", &v) == ESP_OK && v >= 0 && v <= 300) s_cls_off_s = (int)v;
         else if (nvs_get_i32(nvs, "clsoff", &v) == ESP_OK && (v == 0 || v == 1 || v == 2 || v == 5)) s_cls_off_s = (int)v * 60;
         if (nvs_get_i32(nvs, "bumpfree", &v) == ESP_OK) s_bump_free = v != 0;
-        if (nvs_get_i32(nvs, "menushell", &v) == ESP_OK) s_medium_menu_shell = v != 0;
+        s_medium_menu_shell = false;
         if (nvs_get_i32(nvs, "shelltight", &v) == ESP_OK) s_medium_tight = v != 0;
         if (nvs_get_i32(nvs, "shellinside", &v) == ESP_OK && v >= 0 && v <= 65535) s_medium_inside = v;
         if (nvs_get_i32(nvs, "shelloutside", &v) == ESP_OK && v >= 0 && v <= 65535) s_medium_outside = v;
@@ -11750,6 +11761,7 @@ static bool skin_file(const char *dir, const char *name, char *out, size_t n)   
 }
 static __attribute__((noinline, optimize("Os"))) void menu_shell_prepare(void)
 {
+    if (!s_medium_menu_shell) return;
     if (s_menu_shell_attempted) return;
     s_menu_shell_attempted = true;
     char path[160], error[64];
@@ -12918,7 +12930,8 @@ static __attribute__((noinline, optimize("Os"))) void classic_menu(int grp)
     int *const selp = &sel_[grp]; int sel = *selp;
     /* (2026-12-16, owner: "group our classic games same as the colours, P1s all together") a family = the same
      * name without its language: P1, P1 JAPAN, P1 EN and P1 JAPAN EN are P1; DIGIMON V1, V1 JP and V1 EN are DIGIMON V1 */
-    for (int i = 0; i < n; i++) {
+    while (1) {
+        for (int i = 0; i < n; i++) {
         snprintf(cbase[i], sizeof cbase[i], "%s", roms[i].ci->name);
         for (bool cut = true; cut; ) {
             static const char *const TAG_[] = { " EN", " JP", " JAPAN" };
@@ -12929,7 +12942,6 @@ static __attribute__((noinline, optimize("Os"))) void classic_menu(int grp)
             }
         }
     }
-    while (1) {
         /* (2026-12-15) as COLOUR TMGC: the pet's picture, its name, and when it was last played (again after every game) */
         /* top list: a game, or a family row "P1  4 >" where its first member would be (picture and line of the
          * member played last), as COLOUR TMGC */
@@ -12952,6 +12964,16 @@ static __attribute__((noinline, optimize("Os"))) void classic_menu(int grp)
                 years[m] = roms[i].ci->year; kind[m] = i; group_count[m]=0;
             }
             items[m] = ctwo[m]; m++;
+        }
+        if (s_rom_order == 2) {
+            for (int i = 1; i < m; ++i) for (int j = i; j > 0 && strcasecmp(ctwo[j-1], ctwo[j]) > 0; --j) {
+                char tmp[sizeof ctwo[0]]; memcpy(tmp, ctwo[j], sizeof tmp);
+                memcpy(ctwo[j], ctwo[j-1], sizeof tmp); memcpy(ctwo[j-1], tmp, sizeof tmp);
+                const char *yr = years[j]; years[j] = years[j-1]; years[j-1] = yr;
+                int v = kind[j]; kind[j] = kind[j-1]; kind[j-1] = v;
+                v = group_count[j]; group_count[j] = group_count[j-1]; group_count[j-1] = v;
+            }
+            for (int i = 0; i < m; ++i) items[i] = ctwo[i];
         }
         if (sel >= m) sel = 0;
         static int fam_open_[2] = { -1, -1 };          /* after a game from a family: back to that family's list */
@@ -12988,6 +13010,18 @@ static __attribute__((noinline, optimize("Os"))) void classic_menu(int grp)
         else snprintf(path, sizeof path, "/sdcard/roms/%s", roms[g].file);
         if (cls_start(path, roms[g].file, roms[g].ci)) { game_loop(); if (s_low_exit) low_battery_screen(); game_broken_screen(); }
         pet_cache_forget(roms[g].file);           /* (its picture and age may have changed) */
+        if (s_rom_order >= 3) {
+            n = cls_scan_cached(true);
+            memcpy(roms, s_cls_cache, (size_t)n * sizeof roms[0]);
+            int kept = 0;
+            for (int i = 0; i < n; ++i) if (cls_group(roms[i].ci) == grp) {
+                if (kept != i) roms[kept] = roms[i];
+                ++kept;
+            }
+            n = kept;
+            *famp = -1;
+            sel = *selp = 0;
+        }
     }
 }
 
@@ -15446,7 +15480,7 @@ static __attribute__((noinline, optimize("Os"))) void quick_menu_body(void)
         list_item(so, sizeof so, IC_SOUND " SOUND", v);
         list_item(sc, sizeof sc, IC_SCREEN " PICTURE", ">");
         list_item(ex, sizeof ex, IC_EXTRAS " GAME", ">");
-        char bo[24]; list_item(bo, sizeof bo, IC_SHELL " SHELL", ">");
+        char bo[24]; list_item(bo, sizeof bo, IC_SHELL " BORDER", ">");
         const bool care = pet_known() || (s_cls && (cls_is_devil() || cls_ez_tools()));   /* (Devilgotchi: EZCARE / EZGROW) */
         if (care) list_item(gp, sizeof gp, IC_TOOLS " EZTOOLS", ">");
         char dl[24]; list_item(dl, sizeof dl, IC_DLC " DLC", ">");
@@ -15874,24 +15908,15 @@ static __attribute__((noinline, optimize("Os"))) void menus_menu(void)
         list_item(dm, sizeof dm, IC_MOON " MODE", s_theme_dark ? "DARK" : "LIGHT");
         list_item(mb, sizeof mb, IC_MENUBAR " MENU BAR", MB[s_menu_bar]);
         list_item(ro, sizeof ro, IC_ORDER " SORT", RO[s_rom_order]);   /* (2026-12-22, owner: was ROM ORDER in GAME LIST; "LIST ORDER" + "MOST PLAYED" is too wide) */
-        char sh[24];
-        list_item(sh,sizeof sh,IC_PICSHELL " SHELL",">");
-        const char *const items[] = { th, dm, mb, ro, sh };
-        int r = run_list(IC_MENUBAR " MENU", items,
-#if CONFIG_TAMANEST_BOARD_LCD154
-                         4,
-#else
-                         5,
-#endif
-                         sel);
+        const char *const items[] = { th, dm, mb, ro };
+        int r = run_list(IC_MENUBAR " MENU", items, 4, sel);
         if (r < 0) return;
         sel = r;
         if (r == 0) theme_pick();
         else if (r == 1) { s_theme_dark = !s_theme_dark; theme_apply(); save_flag("darkmode", s_theme_dark); }
         else if (r == 2) { static const int NEXT[6] = { 2, 3, 1, 4, 5, 0 };   /* DARK -> LIGHT -> LINED -> MID -> LINE -> PLAIN -> DARK */
                            s_menu_bar = NEXT[s_menu_bar]; save_flag("menubar", s_menu_bar); }
-        else if (r == 3) rom_order_step();
-        else menu_shell_pick();
+        else rom_order_step();
     }
 }
 
@@ -15902,8 +15927,8 @@ static __attribute__((noinline, optimize("Os"))) void border_menu(void)
     while (1) {
         char gc[24], sh[24], cs[24], bt[24], sb[24], bi[24];
         static const char *const BI[3] = { "AUTO", "DARK", "LIGHT" };
-        list_item(sh, sizeof sh, IC_SHELL " SHELL COLOURS", ">");
-        list_item(cs, sizeof cs, IC_PICSHELL " CUSTOM SHELLS", ">");   /* (colour games, Meets/On: not the classic toys) */
+        list_item(sh, sizeof sh, IC_SHELL " COLOURS", ">");
+        list_item(cs, sizeof cs, IC_PICSHELL " CUSTOM", ">");   /* (colour games, Meets/On: not the classic toys) */
         list_item(sb, sizeof sb, IC_HEART " STATUS BARS", s_bars_on ? "ON" : "OFF");
         list_item(gc, sizeof gc, IC_CLOCK " CLOCK", clock_shown() ? "ON" : "OFF");   /* (own setting while a shell picture is used) */
         list_item(bt, sizeof bt, IC_BATT " BATTERY", battery_shown() ? "ON" : "OFF");
@@ -15918,7 +15943,7 @@ static __attribute__((noinline, optimize("Os"))) void border_menu(void)
         items[n] = sb; id[n++] = 1;
         if (s_bars_on && !s_cls && s_food.n) { items[n] = fi; id[n++] = 6; }   /* (only when the game's icons were found) */
         items[n] = gc; id[n++] = 2; items[n] = bt; id[n++] = 3;
-        int r = run_list(IC_SHELL " SHELL", items, n, sel);
+        int r = run_list(IC_SHELL " BORDER", items, n, sel);
         if (r < 0) return;
         sel = r;
         if (id[r] == 0) { if (medium_shell_game()) medium_colour_pick(); else { s_title_right = "THIS GAME"; shell_pick(); s_title_right = NULL; } }
@@ -17850,15 +17875,14 @@ static __attribute__((noinline, optimize("Os"))) void display_settings(void)
         snprintf(value, sizeof value, "%d%%", s_brightness);
         list_item(brightness, sizeof brightness, IC_SUN " BRIGHTNESS", value);
         list_item(size,sizeof size,IC_SIZE " SIZE",SIZE_LABEL[size_index()]);
-        const char *items[] = { brightness, size, IC_SCREEN " PICTURE >", IC_MENUBAR " MENU >", IC_PICSHELL " SHELL >" };
-        int r = run_list(IC_SCREEN " DISPLAY", items, 5, sel);
+        const char *items[] = { brightness, size, IC_SCREEN " PICTURE >", IC_MENUBAR " MENU >" };
+        int r = run_list(IC_SCREEN " DISPLAY", items, 4, sel);
         if (r < 0) return;
         sel = r;
         if (r == 0) brightness_edit();
         else if(r == 1) size_pick();
         else if(r == 2) screen_menu(false);
-        else if(r == 3) menus_menu();
-        else menu_shell_pick();
+        else menus_menu();
     }
 }
 
@@ -18133,6 +18157,18 @@ static __attribute__((noinline, optimize("Os"))) void ui_task(void *arg)
                     snprintf(two[n], sizeof two[n], "%s", short_game_ui_name(s_rom_name[i]));
                     items[n] = two[n]; years[n] = rom_year(s_rom_file[i]); kind[n] = i; group_count[n]=0; n++;
                 }
+            }
+            /* Sort folder rows by their visible names, not by the first ROM
+             * filename in each folder. Keep the row's count and target together. */
+            if (s_rom_order == 2) {
+                for (int i = 1; i < n; ++i) for (int j = i; j > 0 && strcasecmp(two[j-1], two[j]) > 0; --j) {
+                    char tmp[sizeof two[0]]; memcpy(tmp, two[j], sizeof tmp);
+                    memcpy(two[j], two[j-1], sizeof tmp); memcpy(two[j-1], tmp, sizeof tmp);
+                    const char *yr = years[j]; years[j] = years[j-1]; years[j-1] = yr;
+                    int v = kind[j]; kind[j] = kind[j-1]; kind[j-1] = v;
+                    v = group_count[j]; group_count[j] = group_count[j-1]; group_count[j-1] = v;
+                }
+                for (int i = 0; i < n; ++i) items[i] = two[i];
             }
             recent_file[0]=0;
             if (rom_sel >= n) rom_sel = 0;
