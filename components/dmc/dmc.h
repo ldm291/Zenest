@@ -12,9 +12,6 @@ typedef enum {
     DMC_OK, DMC_NOMEM, DMC_BIOS, DMC_IMAGE, DMC_IO, DMC_BAD_SAVE, DMC_CORE
 } DmcResult;
 enum { DMC_WIDTH=96, DMC_HEIGHT=96, DMC_PITCH=128, DMC_LCD_TOP=18 };
-/* TamaNest 2026-12-22: the fan-made Ver.6 starts like Ver.1; the launcher passes this fingerprint for it
- * (its 64 KiB block 0x1a hashes to DMC_V6_BLOCK1A). */
-enum { DMC_FP_V1 = 0xc0f1c9a2u, DMC_FP_V6 = 0xd6c00006u, DMC_V6_BLOCK1A = 0xbfbd2e71u };
 /* FNV-1a of the first 64 KiB provided by the launcher's ROM index. */
 const char *dmc_title(uint32_t fingerprint);
 /* True for the Pendulum Color cartridges using mask ROM 231024A. */
@@ -23,12 +20,7 @@ bool dmc_is_penc(uint32_t fingerprint);
 typedef enum { DMC_KEYS_GAME, DMC_KEYS_DEBUG, DMC_KEYS_IDLE } DmcKeyMode;
 DmcKeyMode dmc_key_mode(const Dmc *d);
 bool dmc_debug_screen(const Dmc *d);
-/* Microseconds to native HH:MM:00, or zero outside verified sleep. */
-uint32_t dmc_next_minute_us(Dmc *d);
-/* Read the live day phase only on a stable home/clock page or in
- * verified standby. No writes to the timer wheel or the saved state. */
-bool dmc_clock_sample(Dmc *d, int64_t *local_us);
-/* Set HH:MM:SS at a safe point. Seconds since local midnight. */
+/* Sync only at home. Seconds since local midnight. */
 bool dmc_sync_clock(Dmc *d, uint32_t seconds);
 typedef struct { bool valid; uint8_t food, strength; } DmcMeters;
 DmcMeters dmc_meters(const Dmc *d);
@@ -39,9 +31,6 @@ bool dmc_pet_flipped(const Dmc *d);
 int32_t dmc_clock_seconds(const Dmc *d);
 const uint8_t *dmc_rom_block(const Dmc *d, unsigned i);   // TamaNest 2026-12-22: cartridge block i (64 KiB) if held in memory, else NULL   // TamaNest 2026-12-22: the game's time of day in seconds, -1 if not valid
 bool dmc_motion_listening(const Dmc *d);
-/* Read-only state of the physical contact debounce and native volume. */
-typedef struct { uint16_t timer_ms, volume; } DmcPendulumState;
-DmcPendulumState dmc_pendulum_state(const Dmc *d);
 enum { DMC_SHAKE=8 }; // bit 3 drives the separate PenC pendulum contact
 enum { DMC_SETTINGS=16 }; // one-shot request for the cartridge's own C menu
 /* Separate discovery groups for the on-cartridge protocols. The
@@ -52,8 +41,6 @@ DmcPins dmc_pins(const Dmc *d);
 bool dmc_contact_read(const Dmc *d, uint8_t service, uint8_t bytes[DMC_PACKET]);
 bool dmc_contact_write(Dmc *d, uint8_t service, const uint8_t bytes[DMC_PACKET]);
 bool dmc_header(uint32_t first_word, size_t size);
-/* TamaNest 2026-12-22: true when the cartridge file is patched (e.g. an English translation), not a clean or played dump. */
-bool dmc_modified(const Dmc *d);
 DmcResult dmc_open(Dmc **out, const char *image, const char *bios,
                    uint32_t fingerprint, void *(*allocate)(size_t), void (*release)(void *));
 void dmc_close(Dmc *d);

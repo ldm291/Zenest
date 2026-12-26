@@ -46,13 +46,27 @@ static uint8_t *cow(uint32_t b)
 {
     if (s_cow[b]) return s_cow[b];
     uint8_t *p = heap_caps_malloc(0x10000, MALLOC_CAP_SPIRAM);
-    if (!p) { if (!s_cow_fail++) ESP_LOGE(TAG, "T18: no PSRAM for a flash block the game writes (PSRAM free %u KB)", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024)); return NULL; }
+    if (!p) {
+        if (!s_cow_fail++) ESP_LOGE(TAG, "T18 cow: block=%lu need=65536 caps=SPIRAM free=%u largest=%u",
+            (unsigned long)b, (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        return NULL;
+    }
     if (s_orig[b]) memcpy(p, s_orig[b], 0x10000); else memset(p, 0xFF, 0x10000);
     s_cow[b] = p; t18_fblk[b] = p;
     return p;
 }
 uint8_t t18_flash_rd(uint32_t a) { a &= 0x7FFFFF; const uint8_t *b = t18_fblk[a >> 16]; return b ? b[a & 0xFFFF] : 0xFF; }
-void t18_flash_prog(uint32_t a, uint8_t v) { a &= 0x7FFFFF; uint8_t *p = cow(a >> 16); if (p) p[a & 0xFFFF] &= v; s_written = true; }
+void t18_flash_prog(uint32_t a, uint8_t v)
+{
+    a &= 0x7FFFFF;
+    const uint8_t old = t18_flash_rd(a);
+    if ((old & v) != old) {
+        uint8_t *p = cow(a >> 16);
+        if (p) p[a & 0xFFFF] = old & v;
+    }
+    s_written = true;
+}
 void t18_flash_erase(uint32_t a, uint32_t size)
 {
     a &= 0x7FFFFF;
@@ -969,31 +983,58 @@ bool t18g_load(const char *path)
     bool ok = fread(&h, sizeof h, 1, f) == 1 && h.magic == SAV_MAGIC && h.ver == SAV_VER && h.sram_len == T18_SRAM_SIZE
               && h.state_len == tg18_state_size(T) && h.nsec <= 128 * 16;
     if (ok && h.rom_fp != s_rom_fp) { ESP_LOGW(TAG, "T18: %s belongs to another ROM - not loaded", path); ok = false; }
+    /* Validate the complete sector list before changing the machine. Do not
+     * allocate a second copy of all flash sectors: on 8 MB boards that
+     * allocation competes with the ROM and the copy-on-write blocks. */
+    long sectors_at = ok ? (long)sizeof h + h.state_len + h.sram_len : -1;
+    if (ok) {
+        if (fseek(f, 0, SEEK_END) != 0) ok = false;
+        long end = ok ? ftell(f) : -1;
+        size_t required = (size_t)sectors_at + (size_t)h.nsec * (4 + SEC);
+        if (end < 0 || (size_t)end < required || fseek(f, sectors_at, SEEK_SET)) ok = false;
+        for (uint32_t i = 0; ok && i < h.nsec; ++i) {
+            uint32_t idx;
+            if (fread(&idx, 4, 1, f) != 1 || idx >= 128 * 16 ||
+                fseek(f, SEC, SEEK_CUR) != 0) ok = false;
+        }
+        if (ok && fseek(f, (long)sizeof h, SEEK_SET)) ok = false;
+    }
     uint8_t *st = ok ? heap_caps_malloc(h.state_len, MALLOC_CAP_SPIRAM) : NULL;
-    if (ok) ok = st && fread(st, 1, h.state_len, f) == h.state_len;
-    /* read everything before changing anything: a short file leaves the fresh start as it is */
-    uint8_t *ram = ok ? heap_caps_malloc(T18_SRAM_SIZE, MALLOC_CAP_SPIRAM) : NULL;
-    if (ok) ok = ram && fread(ram, 1, T18_SRAM_SIZE, f) == T18_SRAM_SIZE;
-    uint8_t *secs = ok && h.nsec ? heap_caps_malloc((size_t)h.nsec * (4 + SEC), MALLOC_CAP_SPIRAM) : NULL;
-    if (ok && (!st || !ram || (h.nsec && !secs))) s_load_nomem = true;
-    if (ok && h.nsec) ok = secs && fread(secs, 4 + SEC, h.nsec, f) == h.nsec;
-    fclose(f);
+    if (ok && !st) { s_load_nomem = true; ok = false; }
+    if (ok && fread(st, 1, h.state_len, f) != h.state_len) ok = false;
     if (ok && tg18_load_state(T, st, h.state_len) != 0) ok = false;
+    free(st);
+    /* A failed read reopens the core below; no save file is modified. */
+    if (ok && fread(t18_sram, 1, T18_SRAM_SIZE, f) != T18_SRAM_SIZE) ok = false;
+    /* Old saves can contain sectors equal to the original ROM. Only
+     * allocate a private block when restoring actually changes a byte. */
+    uint8_t *sector = ok && h.nsec ? heap_caps_malloc(SEC, MALLOC_CAP_SPIRAM) : NULL;
+    if (ok && h.nsec && !sector) { s_load_nomem = true; ok = false; }
     if (ok) {
         wg_reset_gate(); frame_probe_reset();
-        memcpy(t18_sram, ram, T18_SRAM_SIZE);
-        for (uint32_t i = 0; i < h.nsec && ok; i++) {
-            uint32_t idx; memcpy(&idx, secs + i * (4 + SEC), 4);
-            if (idx >= 128 * 16) { ok = false; break; }
-            uint8_t *p = cow(idx / 16);
-            if (!p) { ok = false; s_load_nomem = true; break; }
-            memcpy(p + (idx % 16) * SEC, secs + i * (4 + SEC) + 4, SEC);
+        for (uint32_t i = 0; i < h.nsec && ok; ++i) {
+            uint32_t idx;
+            if (fread(&idx, 4, 1, f) != 1 || idx >= 128 * 16 ||
+                fread(sector, 1, SEC, f) != SEC) { ok = false; break; }
+            unsigned block = idx / 16, offset = (idx % 16) * SEC;
+            const uint8_t *current = t18_fblk[block];
+            if (current && !memcmp(current + offset, sector, SEC)) continue;
+            if (!current) {
+                unsigned j = 0;
+                while (j < SEC && sector[j] == 0xff) ++j;
+                if (j == SEC) continue;
+            }
+            uint8_t *dst = cow(block);
+            if (!dst) { ok = false; s_load_nomem = true; break; }
+            memcpy(dst + offset, sector, SEC);
         }
-        ESP_LOGI(TAG, "T18: loaded %s (%lu changed flash sectors)%s", path, (unsigned long)h.nsec, ok ? "" : " - FAILED");
+        ESP_LOGI(TAG, "T18: loaded %s (%lu changed flash sectors)%s", path,
+                 (unsigned long)h.nsec, ok ? "" : " - FAILED");
     } else ESP_LOGW(TAG, "T18: %s could not be read - fresh start", path);
-    free(st); free(ram); free(secs);
+    free(sector);
+    fclose(f);
     if (!ok) {                                         /* half applied: back to a clean power-on */
-        const uint8_t *blk[128]; for (int b = 0; b < 128; b++) blk[b] = s_base[b];   /* (the fix copies are freed by the reopen) */
+        const uint8_t *blk[128]; for (int b = 0; b < 128; b++) blk[b] = s_base[b];
         void *mem = s_state_own ? NULL : T;
         if (!t18g_open(blk, mem)) ESP_LOGE(TAG, "[R02] T18 reopen after load failure failed");
     }

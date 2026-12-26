@@ -18,12 +18,23 @@ set(TN_PMMINI_SOURCES
     "${PM}/libretro/libretro-common/streams/memory_stream.c" "${PM}/libretro/libretro-common/string/stdstring.c"
     "${PM}/libretro/libretro-common/time/rtime.c" "${PM}/libretro/libretro-common/vfs/vfs_implementation.c"
     "${PM}/pmmini_core.c")
+idf_build_get_property(_tn_board TAMANEST_BOARD)
+if(_tn_board STREQUAL "lcd154")
+    set(TN_BSP esp32_s3_touch_lcd_1_54)
+else()
+    set(TN_BSP esp32_s3_touch_amoled_2_16)
+endif()
 idf_component_register(
     SRCS "main.c" "mix_air.c" "mix_now.c" "wg_panel.c" "rtc_pcf85063.c" "battery_axp2101.c" "wifi_update.c" "file_server.c" "png_out.c" "font_p2_woff2.c" "dlc.c" "t18_bench.c" "t18_game.c" "t18_ble.c" "t18_nest_link.c" "tn4u_ble.c" "battery_lcd154.c" "classic_game.c" "classic/mini191x.c" "classic/v3/v3cpu.c" "classic/ura/vintage_uracpu.c" "classic/t7/t7.c" "classic/t7/t7_cpu.c" "classic/t7/t7_memory.c" "classic/t7/t7_eeprom.c" "classic/t7/t7_sound.c" "classic/t7/figure_data.c" "classic/t7/tn_t7_port.c" "classic/friends_link.c" "classic/cls_pet.c" "classic/dpower/dpower_port.cpp" "classic/devil/devil_bridge.cpp" ${TN_PMMINI_SOURCES} "skin_img.c" "jpg_thumb.c" "motion.c" "irlink.c" "food_rom.c"
     INCLUDE_DIRS "."
     LDFRAGMENTS "classic.lf"
-    REQUIRES dmc tama_core t18_core fatfs esp_timer esp_partition nvs_flash esp_driver_gpio perfmon esp_pm esp_driver_usb_serial_jtag app_update esp_wifi esp_netif esp_event esp_http_client mbedtls esp_http_server dns_server bt esp_adc
+    PRIV_REQUIRES spi_flash sdmmc
+    REQUIRES dmc ${TN_BSP} paradise_adapter lvgl__lvgl espressif__esp_tinyusb pix_core smart_core tama_core t18_core fatfs esp_timer esp_partition nvs_flash esp_driver_gpio perfmon esp_pm esp_driver_usb_serial_jtag app_update esp_wifi esp_netif esp_event esp_http_client mbedtls esp_http_server dns_server bt esp_adc
 )
+option(TAMANEST_PIX_SKIP_UNCHANGED "Skip unchanged Pix game-area transfers" OFF)
+if(TAMANEST_PIX_SKIP_UNCHANGED)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE TAMANEST_PIX_SKIP_UNCHANGED=1)
+endif()
 
 # Developer build (battery diary, flash-save records, traces) without editing main.c: idf.py -DTAMANEST_DEV=1 ...
 if(TAMANEST_DEV)
@@ -51,6 +62,9 @@ endif()
 if(TAMANEST_MENUSHOT)   # 2026-12-07: README screenshots - a menu shown unchanged for 3 s is printed over USB (MSHOT lines)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE TL_MENUSHOT=1)
 endif()
+if(TAMANEST_FRAMECAPTURE) # Development preview: save the displayed 480x480 RGB565 framebuffer to the SD card
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE TL_FRAMECAPTURE=1)
+endif()
 if(TAMANEST_T18BENCH)   # T18 (Meets/On) speed test at start-up, ROM in SD:/t18/
     target_compile_definitions(${COMPONENT_LIB} PRIVATE TL_T18BENCH=1)
 endif()
@@ -65,3 +79,26 @@ target_include_directories(${COMPONENT_LIB} PRIVATE "${PM}/source" "${PM}/resour
     "${PM}/libretro/libretro-common/include")
 set_source_files_properties(${TN_PMMINI_SOURCES} PROPERTIES COMPILE_DEFINITIONS "__LIBRETRO__;MINX_AUDIOFREQ=44100;MINX_AUDIOINC=184969"
     COMPILE_OPTIONS "-Wno-error;-O2")
+
+option(TAMANEST_ACCESSORY_PROFILE "Measure accessory gameplay stages" OFF)
+if(TAMANEST_ACCESSORY_PROFILE)
+ target_compile_definitions(${COMPONENT_LIB} PRIVATE TAMANEST_ACCESSORY_PROFILE=1)
+endif()
+
+idf_build_get_property(_gameplay_bench TAMANEST_GAMEPLAY_BENCH)
+if(_gameplay_bench)
+ option(TAMANEST_PARA_DAMAGE_AB "Run dedicated Paradise strip comparison" OFF)
+ if(TAMANEST_PARA_DAMAGE_AB)
+   target_compile_definitions(${COMPONENT_LIB} PRIVATE TAMANEST_PARA_DAMAGE_AB=1)
+ endif()
+ target_sources(${COMPONENT_LIB} PRIVATE fixture_guard.c)
+ target_compile_definitions(${COMPONENT_LIB} PRIVATE TAMANEST_GAMEPLAY_BENCH=1 TAMANEST_ACCESSORY_PROFILE=1)
+ foreach(operation esp_flash_write esp_flash_write_encrypted esp_flash_erase_chip esp_flash_erase_region sdmmc_write_sectors sdmmc_erase_sectors nvs_flash_init nvs_flash_init_partition nvs_flash_erase nvs_flash_erase_partition nvs_open nvs_open_from_partition sdmmc_host_do_transaction rename unlink remove mkdir rmdir fopen)
+  target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=${operation}")
+ endforeach()
+endif()
+idf_build_get_property(_region_file TAMANEST_REGION_CHECKPOINT)
+if(_gameplay_bench AND TAMANEST_PARA_DAMAGE_AB AND _region_file)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_REGION_AB=1)
+    target_add_binary_data(${COMPONENT_LIB} "${_region_file}" BINARY RENAME_TO scene_chk)
+endif()
