@@ -249,8 +249,8 @@ static void paradise_menu(void)
         if (dirty & 128) save_flag("accshell", s_accessory_shell);
         if (dirty & 256) save_flag("accsync", s_accessory_clock_sync);
         if (dirty & 512) save_flag("acctone", s_accessory_tone);
-        if (dirty & 1024) { save_flag("gclock", s_game_clock); save_flag("gclock_sk", s_gclock_sk); }
-        if (dirty & 2048) { save_flag("batshow", s_battery_on); save_flag("bat_sk", s_bat_sk); save_flag("batpct", s_bat_pct_on); save_flag("batonly", s_bat_only); }
+        if (dirty & 1024) save_flag("gclock", s_game_clock);
+        if (dirty & 2048) { save_flag("batshow", s_battery_on); save_flag("bat_sk", s_bat_sk); save_flag("batpct", s_bat_pct_on); save_flag("baticon", s_bat_icon_on); }
         if (dirty & 4096) save_flag("bars", s_bars_on);
         if (dirty & 8192) save_flag("bordink", s_border_ink);
         if (dirty & 16384) accessory_shell_store();

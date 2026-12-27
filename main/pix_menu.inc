@@ -182,10 +182,8 @@ static void accessory_shell_menu(void)
                 vlcd_clear(0); vlcd_text_center(82,"PET STATS UNAVAILABLE",2);
                 vlcd_text_center(106,"FOR THIS CORE",1); vlcd_present(); vTaskDelay(pdMS_TO_TICKS(850));
             }
-        } else if(selected==4) {
-            if(s_shell_pic) { s_gclock_sk=!s_gclock_sk; save_flag("gclock_sk",s_gclock_sk); }
-            else { s_game_clock=!s_game_clock; save_flag("gclock",s_game_clock); }
-        } else battery_toggle();
+        } else if(selected==4) game_clock_toggle();
+        else battery_toggle();
     }
 }
 
@@ -621,7 +619,7 @@ static int accessory_rom_list(const char *title,const char *const *labels,
         years[i]=family==0?"2025":family==2?"2021":strcasestr(paths[i],"party")?"2022":"2021";
     }
     s_list_right=years;
-    s_list_rows=4;
+    s_list_rows=5;
     s_tmgc_simple=true;
     int selected=run_list(title,items,count,0);
     s_list_right=NULL;

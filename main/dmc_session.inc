@@ -372,7 +372,7 @@ static void dc_display_menu(void)
         switch(ids[sel]){
         case DC_OPT_SIZE:{
             int r=run_list(IC_SIZE " SIZE",sizes,5,dc_zoom-1);
-            if(r>=0 && r<5 && dc_zoom!=r+1){dc_zoom=r+1;save_flag("dmc_zoom",dc_zoom);}
+            if(r>=0 && r<5 && dc_zoom!=r+1){dc_zoom=r+1;s_menu_size_changed=true;save_flag("dmc_zoom",dc_zoom);}
             break;
         }
         case DC_OPT_LCD:dc_lcd=!dc_lcd;save_flag("dmc_lcd",dc_lcd);dc_colours();break;
@@ -704,6 +704,9 @@ static bool dc_send(const DcRegion *windows,unsigned count,bool dual)
             uint16_t *buf=flip?dc_extra:s_strip;
             for(int sy=y;sy<end;sy++)
                 dc_expand(buf+(sy-y)*w*z,s_shown[sy]+left,right-left);
+            if(z==4 && s_round_corners)
+                for(int py=y0+y*z;py<y0+end*z;++py)
+                    rounded_game_row(buf+(py-y0-y*z)*w,py,x0+left*z,x0+right*z,x0,DMC_WIDTH*z);
             if(esp_lv_adapter_dummy_draw_blit(s_disp,x0+left*z,y0+y*z,x0+right*z,y0+end*z,buf,!dual)!=ESP_OK){
                 if(dual)panel_cmd(0x00);
                 return false;
@@ -739,15 +742,17 @@ static void dc_shell_preview(void)
 }
 static void dc_sat_preview(int k,int n,int value)
 {
+    (void)k; (void)n;
     dc_preview_frame();
-    sat_slider_draw(k,n,value);
+    sat_slider_draw(value);
 }
 static int64_t dc_wake_until;          /* (owner 2026-12-22) the quick menu closed on a dark toy: a short A wakes it */
 static void dc_present(bool *force)
 {
     xSemaphoreTake(s_ready_mtx,portMAX_DELAY);
-    if(!dc_picture){xSemaphoreGive(s_ready_mtx);return;}
+    if(!dc_picture && !(dc_light && s_lcd_off_shown)){xSemaphoreGive(s_ready_mtx);return;}
     if(!dc_light && esp_timer_get_time()<dc_wake_until+400000){xSemaphoreGive(s_ready_mtx);return;}   /* (waking: no dark flash) */
+    const bool has_picture = dc_picture;
     dc_picture=false;
     const unsigned rows = *force || !dc_rows || s_lcd_off_shown ? 0xffu : dc_rows;   /* (waking: everything) */
     dc_rows=0;
@@ -756,8 +761,7 @@ static void dc_present(bool *force)
         if(!s_lcd_off_shown){
             ESP_LOGI(TAG,"[DMC] the game switched its screen off");
             bsp_display_brightness_set(0);
-            panel_fill_black(0,0,SCR_W,SCR_H);
-            panel_sleep();
+            panel_game_sleep();
             s_lcd_off_shown=true;
             low_power(true);                       /* (2026-12-22) the board may light-sleep, as in the other games */
         }
@@ -766,7 +770,13 @@ static void dc_present(bool *force)
     }
     int64_t begin=esp_timer_get_time();
     const bool waking=s_lcd_off_shown;
-    if(waking){ low_power(false); panel_wake_begin(); *force=true; ESP_LOGI(TAG,"[DMC] the game switched its screen on"); }
+    if(waking){
+        low_power(false); panel_wake_now();
+        bsp_display_brightness_set(s_brightness);
+        s_lcd_off_shown=false; *force=true;
+        ESP_LOGI(TAG,"[DMC] the game switched its screen on");
+    }
+    if (!has_picture) { xSemaphoreGive(s_ready_mtx); return; }
     DcDamage damage; damage.n=0;
     for(int y=0;y<DMC_HEIGHT;y++){
         if(!(rows & (1u << ((y+DMC_LCD_TOP)>>4))))continue;
@@ -791,7 +801,6 @@ static void dc_present(bool *force)
     pm_hold(s_pm_disp,true);
     const bool flushed=dc_flush(windows,count);
     pm_hold(s_pm_disp,false);
-    if(waking)panel_wake_end();
     if(!flushed){
         *force=true;
         xSemaphoreTake(s_ready_mtx,portMAX_DELAY);
@@ -800,7 +809,6 @@ static void dc_present(bool *force)
         return;
     }
     dc_has_frame=true;
-    if(s_lcd_off_shown){bsp_display_brightness_set(s_brightness);s_lcd_off_shown=false;}
     *force=false;
     unsigned us=(unsigned)(esp_timer_get_time()-begin);
     if(us>dc_blit_peak)dc_blit_peak=us;

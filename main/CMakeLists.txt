@@ -102,3 +102,12 @@ if(_gameplay_bench AND TAMANEST_PARA_DAMAGE_AB AND _region_file)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_REGION_AB=1)
     target_add_binary_data(${COMPONENT_LIB} "${_region_file}" BINARY RENAME_TO scene_chk)
 endif()
+
+# Opt-in AMOLED direct menu baseline measurements.
+if(TAMANEST_UI_TRACE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE TAMANEST_UI_TRACE=1)
+endif()
+
+if(TAMANEST_UI_TRACE AND TAMANEST_UI_TRACE_REGIONS)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE TAMANEST_UI_TRACE_REGIONS=1)
+endif()
