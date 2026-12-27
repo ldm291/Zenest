@@ -84,6 +84,7 @@ static bool paradise_save_session(ParadiseAdapter *core, const char *save, const
 static void paradise_play(const char *path)
 {
     colour_workspace_release();
+    accessory_loading(path);
     FILE *rom = fopen(path, "rb");
     struct stat st;
     uint8_t header[64];
@@ -114,7 +115,8 @@ static void paradise_play(const char *path)
         free(buf); fclose(sf);
         if (!ok) goto done;
     } else if (errno != ENOENT) goto done;
-    accessory_shell_image(s_accessory_custom_shell);
+    loading_finish();
+    if (medium_shell_game()) menu_shell_prepare();
     s_time_warp = 1;
     accessory_audio_reset(true);
     esp_lv_adapter_set_dummy_draw(s_disp, true); display = true;
@@ -126,22 +128,31 @@ static void paradise_play(const char *path)
     s_emu_running = true;
     accessory_profile_begin("Paradise");
     profile_active=true;
+    bool capture_chord = false;
     while (true) {
         keys_poll();
         unsigned keys = s_keys & 7;
+        const bool capture = keys == 3;
+        if (capture && !capture_chord && have_frame)
+            accessory_screenshot(path, frame);
+        capture_chord = capture;
+        if (capture) keys = 0;
         int64_t now = esp_timer_get_time();
-        if ((keys & 5) == 5) {
+        if (s_quit_req || (keys & 5) == 5) {
+            s_quit_req = false;
+            ESP_LOGI(TAG, "Save & Quit via shortcut");
             if (paradise_save_session(&core, save, backup, pending)) { failed = false; break; }
             vlcd_clear(0); vlcd_text_center(90, "SAVE FAILED", 2); vlcd_present();
             do { keys_poll(); if (s_keys & 7) vTaskDelay(1); } while (s_keys & 7);
             redraw = have_frame; clear_border = true; continue;
         }
-        if (keys == 4) {
+        if (keys == 4 || s_quick_key_req) {
             if (!exit_since) exit_since = now;
-            if (now - exit_since >= MENU_HOLD_MS * 1000LL) {
+            if (s_quick_key_req || now - exit_since >= MENU_HOLD_MS * 1000LL) {
+                s_quick_key_req = false;
                 paradise_adapter_buttons(&core, 0);
                 accessory_audio_reset(false);
-                AccessoryAction action = accessory_quick_settings(path, have_frame ? frame : NULL);
+                AccessoryAction action = accessory_quick_settings();
                 if (action != ACCESSORY_RESUME) {
                     if (paradise_save_session(&core, save, backup, pending)) {
                         if (action == ACCESSORY_RESTART) {
@@ -196,12 +207,14 @@ static void paradise_play(const char *path)
         vTaskDelay(1);
     }
 done:
+    loading_anim_stop();
     if(profile_active) accessory_profile_report(true);
     accessory_audio_reset(false);
     skin_shell_free();
     s_emu_running = false;
-    s_medium_fb_valid = false;
-    if (display) esp_lv_adapter_set_dummy_draw(s_disp, false);
+    s_quit_req = s_quick_key_req = s_care_key_req = false;
+    s_medium_fb_valid = s_direct_strip_valid = false;
+    if (display) s_accessory_menu_pending = true;
     paradise_adapter_destroy(&core);
     if (rom) fclose(rom);
     free(frame);
@@ -213,7 +226,9 @@ static void paradise_worker_simple(void *arg)
 {
     ParaSimpleRun *r = arg;
     s_accessory_settings_task = xTaskGetCurrentTaskHandle();
+    border_profile_begin(r->path);
     paradise_play(r->path);
+    border_profile_end();
     s_accessory_settings_task = NULL;
     xSemaphoreGive(r->done);
     vTaskSuspend(NULL);
@@ -246,14 +261,15 @@ static void paradise_menu(void)
         if (dirty & 16) save_flag("lcdfx", s_lcd_fx);
         if (dirty & 32) save_flag("pix_strength", s_filter_strength);
         if (dirty & 64) save_flag("sound", s_sound);
-        if (dirty & 128) save_flag("accshell", s_accessory_shell);
+        if (dirty & 128) save_flag("corners", s_round_corners);
+        if (dirty & 16384) save_flag("bordercol", s_border_ui_col);
         if (dirty & 256) save_flag("accsync", s_accessory_clock_sync);
         if (dirty & 512) save_flag("acctone", s_accessory_tone);
         if (dirty & 1024) save_flag("gclock", s_game_clock);
         if (dirty & 2048) { save_flag("batshow", s_battery_on); save_flag("bat_sk", s_bat_sk); save_flag("batpct", s_bat_pct_on); save_flag("baticon", s_bat_icon_on); }
         if (dirty & 4096) save_flag("bars", s_bars_on);
+        if (dirty & 32768) save_flag("bordfx", s_border_fx);
         if (dirty & 8192) save_flag("bordink", s_border_ink);
-        if (dirty & 16384) accessory_shell_store();
     } else ESP_LOGE(TAG, "Cannot allocate Paradise task");
     vSemaphoreDelete(run.done);
 }

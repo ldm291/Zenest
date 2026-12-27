@@ -271,7 +271,7 @@ static void dc_worker(void *unused)
 
 /* The 96x96 guest keeps its own display preferences. Do not rebuild or
  * modify the launcher's colour tables when changing games. */
-static int dc_zoom,dc_effect,dc_strength,dc_sat=100;
+static int dc_zoom, dc_sat = 100;
 static bool dc_lcd;
 static uint16_t *dc_extra,*dc_lut;
 static uint16_t dc_rgb(uint16_t c)
@@ -348,7 +348,7 @@ static void dc_display_menu(void)
         list_item(size,sizeof size,IC_SIZE " SIZE",value);
         int cur=0;
         for(int i=0;i<FX_N;i++)if(FX_VAL[i]==dc_effect)cur=i;
-        list_item(fx,sizeof fx,IC_GRID " LCD EFFECT",LCD_FX_NAME[cur]);
+        list_item(fx,sizeof fx,IC_GRID " EFFECT",LCD_FX_NAME[cur]);
         list_item(intensity,sizeof intensity,IC_CHILD " INTENSITY",FILTER_STRENGTH_NAME[dc_strength-1]);
         list_item(lcd,sizeof lcd,IC_SCREEN " LCD COLOURS",dc_lcd?"ON":"OFF");
         snprintf(value,sizeof value,"%d%%",dc_sat);
@@ -376,13 +376,13 @@ static void dc_display_menu(void)
             break;
         }
         case DC_OPT_LCD:dc_lcd=!dc_lcd;save_flag("dmc_lcd",dc_lcd);dc_colours();break;
-        case DC_OPT_PATTERN:{
-            int r=option_pick(IC_GRID " LCD EFFECT",LCD_FX_NAME,FX_N,cur,lcd_fx_info);
-            if(r>=0 && r<FX_N && dc_effect!=FX_VAL[r]){dc_effect=FX_VAL[r];save_flag("dmc_fx",dc_effect);}
+        case DC_OPT_PATTERN:
+            dc_effect = FX_VAL[(cur + 1) % FX_N];
+            if (s_border_fx) s_menu_size_changed = true;
+            save_flag("dmc_fx", dc_effect);
             break;
-        }
-        case DC_OPT_STRENGTH:dc_strength=dc_strength%3+1;save_flag("dmc_strength",dc_strength);break;
-        case DC_OPT_SHELL:s_border_fx=!s_border_fx;save_flag("bordfx",s_border_fx);s_bars_redraw=s_clock_redraw=s_bat_redraw=true;dc_drawn_stats=~0u;break;
+        case DC_OPT_STRENGTH:if(s_border_fx) s_menu_size_changed=true;dc_strength=dc_strength%3+1;save_flag("dmc_strength",dc_strength);break;
+        case DC_OPT_SHELL:s_menu_size_changed=true;s_border_fx=!s_border_fx;save_flag("bordfx",s_border_fx);s_bars_redraw=s_clock_redraw=s_bat_redraw=true;dc_drawn_stats=~0u;break;
         case DC_OPT_SAT:dc_saturation_edit();break;
         case DC_OPT_BUTTONS:flip_toggle();break;
         }
@@ -413,7 +413,7 @@ static uint16_t dc_border_px(uint16_t c,int x,int y)
  * (the same setting as the other games); the LCD colours always */
 static uint16_t dc_shell_px(uint16_t c,int x,int y)
 {
-    return s_border_fx && dc_effect == FX_STRIPES ? dc_border_px(c,x,y) : dc_tint(c);
+    return s_border_fx && dc_effect != FX_OFF ? dc_border_px(c,x,y) : dc_tint(c);
 }
 /* The six Display rows end at panel Y=306. Show a native-scale centre
  * crop below them, inside the existing menu blit. The colour samples
@@ -568,14 +568,7 @@ static void dc_bars(void)
  * the bottom border; touch on only while it is open. 5X has no border: SCREENSHOT IN 3S there (and on the 1.54). */
 static bool dc_sb_on;
 static int64_t dc_sb_until;                       /* "SAVED" / "FAILED" shown until then */
-static bool dc_sb_possible(void)
-{
-#if CONFIG_TAMANEST_BOARD_LCD154
-    return false;
-#else
-    return dc_zoom <= 4;
-#endif
-}
+static bool dc_sb_possible(void) { return false; }
 static int dc_sb_y(void) { const int lo = (SCR_W - DMC_WIDTH * dc_zoom) / 2; return (SCR_H - lo + (lo - SB_H * 3) / 2) & ~1; }
 static void dc_sb_draw(void)
 {
@@ -770,13 +763,12 @@ static void dc_present(bool *force)
     }
     int64_t begin=esp_timer_get_time();
     const bool waking=s_lcd_off_shown;
+    /* The backlight signal may arrive before the first new picture. */
+    if (!has_picture) { xSemaphoreGive(s_ready_mtx); return; }
     if(waking){
         low_power(false); panel_wake_now();
-        bsp_display_brightness_set(s_brightness);
-        s_lcd_off_shown=false; *force=true;
-        ESP_LOGI(TAG,"[DMC] the game switched its screen on");
+        *force=true;
     }
-    if (!has_picture) { xSemaphoreGive(s_ready_mtx); return; }
     DcDamage damage; damage.n=0;
     for(int y=0;y<DMC_HEIGHT;y++){
         if(!(rows & (1u << ((y+DMC_LCD_TOP)>>4))))continue;
@@ -809,6 +801,10 @@ static void dc_present(bool *force)
         return;
     }
     dc_has_frame=true;
+    if (waking) {
+        s_lcd_off_shown = false;
+        bsp_display_brightness_set(s_brightness);
+    }
     *force=false;
     unsigned us=(unsigned)(esp_timer_get_time()-begin);
     if(us>dc_blit_peak)dc_blit_peak=us;
@@ -910,7 +906,7 @@ static void dc_release_keys(void)
 static bool dc_menu(Dmc *d, const char *save)
 {
     int sel = 0;
-    bool restart_armed = false, export_armed = false, off_armed = false;
+    bool export_armed = false;
     for (;;) {
         char light[24], volume[24], pic[24], shell[24], game[24], value[12];
         snprintf(value, sizeof value, "%d%%", s_brightness);
@@ -920,35 +916,21 @@ static bool dc_menu(Dmc *d, const char *save)
         list_item(pic, sizeof pic, IC_SCREEN " PICTURE", ">");
         list_item(shell, sizeof shell, IC_SHELL " SHELL", dc_zoom == 5 ? "1X-4X >" : ">");   /* (no shell at 5X) */
         list_item(game, sizeof game, IC_EXTRAS " GAME", ">");
-        const char *items[] = { light, volume, pic, shell, game, dc_sb_possible() ? IC_CAMERA " SCREENSHOT" : IC_CAMERA " SCREENSHOT IN 3S",
-            IC_QUIT " SAVE & QUIT",
-            off_armed ? IC_POWER " SAVE+OFF: B AGAIN" : IC_POWER " SAVE & POWER OFF",
-            restart_armed ? IC_RESTART " RESTART: B AGAIN" : IC_RESTART " RESTART ROM",
+        const char *items[] = { light, volume, pic, shell, game, IC_POWER " SESSION >",
             export_armed ? IC_EXPORT " EXPORT: B AGAIN" : IC_EXPORT " EXPORT SAVE" };
-        enum { D_LIGHT, D_SOUND, D_PIC, D_SHELL, D_GAME, D_SHOT, D_QUIT, D_OFF, D_RESTART, D_EXPORT };
-        s_list_sep = D_QUIT;
+        enum { D_LIGHT, D_SOUND, D_PIC, D_SHELL, D_GAME, D_SESSION, D_EXPORT };
+        s_list_sep = D_SESSION;
         int r = run_list(IC_QUICK " QUICK MENU", items, sizeof items / sizeof items[0], sel);
         s_list_sep = -1;
         if (r < 0) return false;                   /* C: back to the game */
         sel = r;
-        if (r != D_OFF) off_armed = false;
-        if (r != D_RESTART) restart_armed = false;
         if (r != D_EXPORT) export_armed = false;
         if (r == D_LIGHT) brightness_edit();
         else if (r == D_SOUND) sound_edit();
         else if (r == D_PIC) dc_display_menu();
         else if (r == D_SHELL) border_menu();
         else if (r == D_GAME) { if (game_menu()) return false; }
-        else if (r == D_SHOT) {
-            if (dc_sb_possible()) { if (!dc_sb_on) touch_enable(true); dc_sb_on = true; s_shotbar_state = 0; dc_sb_until = 0; return false; }   /* (drawn with the border) */
-            s_shot_show = 0; s_shot_at = esp_timer_get_time() + 3000000; return false;
-        }
-        else if (r == D_RESTART) {
-            if (!restart_armed) { restart_armed = true; continue; }
-            if (!dc_pause()) return false;
-            dmc_restart(d); dc_has_frame = false; s_clk_resync = s_clock_sync;   /* (the cartridge's flash is kept) */
-            dc_set(DC_RUN); return false;
-        } else if (r == D_EXPORT) {
+        else if (r == D_EXPORT) {
             if (!export_armed) { export_armed = true; continue; }
             export_armed = false;
             const bool paused = dc_pause();
@@ -956,13 +938,20 @@ static bool dc_menu(Dmc *d, const char *save)
             if (paused) dc_set(DC_RUN);
             if (ok) tool_msg(IC_EXPORT " EXPORT SAVE", "SAVE COPIED TO SD CARD IN EXPORTS.", NULL);
             else show_error("EXPORT FAILED", "CHECK SD CARD");
-        } else {                                   /* SAVE & QUIT, SAVE & POWER OFF */
-            if (r == D_OFF && !off_armed) { off_armed = true; continue; }
+        } else if (r == D_SESSION) {
+            const int action = quick_session_pick();
+            if (action < 0) continue;
+            if (action == SESSION_RESTART) {
+                if (!dc_pause()) return false;
+                dmc_restart(d); dc_has_frame = false; s_clk_resync = s_clock_sync;
+                dc_set(DC_RUN);
+                return false;
+            }
             if (!dc_pause()) return true;          /* (the worker has stopped) */
             save_daily_backup(s_game_file, save);
             if (dmc_save(d, save) == DMC_OK) {
                 dc_saved(d, s_game_file);
-                if (r == D_OFF) { ESP_LOGI(TAG, "Quick menu SAVE & POWER OFF"); s_power_req = true; }
+                if (action == SESSION_OFF) s_power_req = true;
                 return true;
             }
             show_error("SAVE FAILED", "CHECK SD CARD");
@@ -1078,8 +1067,9 @@ static void dmc_session(const char *filename)
             if (!low) low = now;
             if (now - low >= 15000000) s_low_exit = true;
         } else low = 0;
-        bool menu = host.held && !host.combo && now - host.start >= MENU_HOLD_MS*1000LL;
-        const bool quit_hold = menu && host.second;   /* (owner 2026-12-22) C tap, then C held = save and quit, as the other games */
+        bool menu = s_quick_key_req || (host.held && !host.combo && now - host.start >= MENU_HOLD_MS*1000LL);
+        s_quick_key_req = false;
+        const bool quit_hold = s_quit_req || (s_keys & 5) == 5 || (menu && host.second);   /* (owner 2026-12-22) C tap, then C held = save and quit, as the other games */
         if (menu && !quit_hold) {                  /* (owner 2026-12-22) the quick menu does not pause the game, as the other games */
             s_btn_mask = 0;
             s_vlcd_direct = true;
@@ -1116,7 +1106,7 @@ static void dmc_session(const char *filename)
                 if (s_lcd_off_shown) { low_power(false); panel_wake_now(); bsp_display_brightness_set(s_brightness); }
                 s_lcd_off_shown = false;
                 s_ui_poke = esp_timer_get_time();
-                if (quit_hold) ESP_LOGI(TAG, "[DMC] C tap + hold: save and quit");
+                if (quit_hold) ESP_LOGI(TAG, "[DMC] Save & Quit via shortcut");
                 save_daily_backup(filename, save);
                 if (dmc_save(d, save) != DMC_OK) show_error("SAVE FAILED", "CHECK SD CARD");
                 else dc_saved(d,filename);
@@ -1155,6 +1145,7 @@ static void dmc_session(const char *filename)
     pm_hold(s_pm_ui,true);
     while (dc_state() != DC_DONE && dc_state() != DC_FAULT) vTaskDelay(1);
     s_emu_running = false;
+    s_quit_req = s_quick_key_req = s_care_key_req = false;
     s_medium_fb_valid = false;
     s_game_hz = 0; s_audio_mode = CL_AUDIO_ORIGINAL;
     s_btn_mask = 0; tone_reset();

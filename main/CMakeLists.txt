@@ -25,7 +25,7 @@ else()
     set(TN_BSP esp32_s3_touch_amoled_2_16)
 endif()
 idf_component_register(
-    SRCS "main.c" "mix_air.c" "mix_now.c" "wg_panel.c" "rtc_pcf85063.c" "battery_axp2101.c" "wifi_update.c" "file_server.c" "png_out.c" "font_p2_woff2.c" "dlc.c" "t18_bench.c" "t18_game.c" "t18_ble.c" "t18_nest_link.c" "tn4u_ble.c" "battery_lcd154.c" "classic_game.c" "classic/mini191x.c" "classic/v3/v3cpu.c" "classic/ura/vintage_uracpu.c" "classic/t7/t7.c" "classic/t7/t7_cpu.c" "classic/t7/t7_memory.c" "classic/t7/t7_eeprom.c" "classic/t7/t7_sound.c" "classic/t7/figure_data.c" "classic/t7/tn_t7_port.c" "classic/friends_link.c" "classic/cls_pet.c" "classic/dpower/dpower_port.cpp" "classic/devil/devil_bridge.cpp" ${TN_PMMINI_SOURCES} "skin_img.c" "jpg_thumb.c" "motion.c" "irlink.c" "food_rom.c"
+    SRCS "main.c" "gif_out.c" "gif_in.c" "mix_air.c" "mix_now.c" "wg_panel.c" "rtc_pcf85063.c" "battery_axp2101.c" "wifi_update.c" "file_server.c" "png_out.c" "font_p2_woff2.c" "dlc.c" "t18_bench.c" "t18_game.c" "t18_ble.c" "t18_nest_link.c" "tn4u_ble.c" "battery_lcd154.c" "classic_game.c" "classic/mini191x.c" "classic/v3/v3cpu.c" "classic/ura/vintage_uracpu.c" "classic/t7/t7.c" "classic/t7/t7_cpu.c" "classic/t7/t7_memory.c" "classic/t7/t7_eeprom.c" "classic/t7/t7_sound.c" "classic/t7/figure_data.c" "classic/t7/tn_t7_port.c" "classic/friends_link.c" "classic/cls_pet.c" "classic/dpower/dpower_port.cpp" "classic/devil/devil_bridge.cpp" ${TN_PMMINI_SOURCES} "skin_img.c" "jpg_thumb.c" "motion.c" "irlink.c" "food_rom.c"
     INCLUDE_DIRS "."
     LDFRAGMENTS "classic.lf"
     PRIV_REQUIRES spi_flash sdmmc

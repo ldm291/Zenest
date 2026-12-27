@@ -167,8 +167,8 @@ esp_err_t bsp_sdcard_mount(void)
         .max_files = 5,
         .allocation_unit_size = 16 * 1024};
 
-    const sdmmc_host_t host = SDMMC_HOST_DEFAULT();
-    const sdmmc_slot_config_t slot_config = {
+    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    sdmmc_slot_config_t slot_config = {
         .clk = BSP_SD_CLK,
         .cmd = BSP_SD_CMD,
         .d0 = BSP_SD_D0,
@@ -185,10 +185,19 @@ esp_err_t bsp_sdcard_mount(void)
         .flags = 0,
     };
 
-#if !CONFIG_FATFS_LONG_FILENAMES
+#if CONFIG_FATFS_LFN_NONE
     ESP_LOGW(TAG, "Warning: Long filenames on SD card are disabled in menuconfig!");
 #endif
 
+    esp_err_t err = esp_vfs_fat_sdmmc_mount(BSP_SD_MOUNT_POINT, &host, &slot_config, &mount_config, &bsp_sdcard);
+    if (err != ESP_ERR_INVALID_CRC && err != ESP_ERR_TIMEOUT) return err;
+
+    /* Retry the 1-bit bus with pull-ups and a lower transfer clock.
+     * Card identification itself still uses the driver's probing clock. */
+    vTaskDelay(pdMS_TO_TICKS(250));
+    slot_config.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
+    host.max_freq_khz = 10000;
+    ESP_LOGW(TAG, "SD retry: pull-ups, 10 MHz");
     return esp_vfs_fat_sdmmc_mount(BSP_SD_MOUNT_POINT, &host, &slot_config, &mount_config, &bsp_sdcard);
 }
 
@@ -492,7 +501,7 @@ esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_hand
     ESP_ERROR_CHECK(spi_bus_initialize(BSP_LCD_SPI_NUM, &buscfg, SPI_DMA_CH_AUTO));
 
     esp_lcd_panel_io_spi_config_t io_config = CO5300_PANEL_IO_QSPI_CONFIG(BSP_LCD_CS, NULL, NULL);
-    io_config.trans_queue_depth = 3;
+    io_config.trans_queue_depth = 2;
     co5300_vendor_config_t vendor_config = {
         .init_cmds = lcd_init_cmds,
         .init_cmds_size = sizeof(lcd_init_cmds) / sizeof(lcd_init_cmds[0]),
@@ -571,10 +580,12 @@ static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
             .rotation = cfg->rotation,
             .hor_res = BSP_LCD_H_RES,
             .ver_res = BSP_LCD_V_RES,
-            .buffer_height = 16,   /* TamaNest: was 50 (48 KB internal bounce per flush; 16 rows = 15 KB) */
-            .use_psram = true,
+            /* Internal draw buffers avoid allocating a SPI bounce buffer for
+             * each LVGL flush after Wi-Fi releases its memory. */
+            .buffer_height = 6,
+            .use_psram = false,
             .enable_ppa_accel = false,
-            .require_double_buffer = true,
+            .require_double_buffer = false,
         },
         .tear_avoid_mode = cfg->tear_avoid_mode,
     };
