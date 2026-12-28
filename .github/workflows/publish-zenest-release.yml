@@ -1,0 +1,19 @@
+name: Publish Zenest firmware release
+on:
+  push:
+    branches: ["release/zenest-1.16.3"]
+    paths: ["release/zenest-amoled216.bin"]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish firmware
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          echo 'f5e1ad86966403692f393ed1563aef656bd58a7454b251d7cc0ba188411d7cd7  release/zenest-amoled216.bin' | sha256sum --check
+          gh release create v1.16.3-zenest.1 release/zenest-amoled216.bin --target 5942c60169eba511a93c5e2000c4999e1e0d3451 --title "Zenest 1.16.3" --notes "Zenest firmware for Waveshare ESP32-S3 Touch AMOLED 2.16. Includes menu layout, Tiny effect, status positioning and game wake rendering fixes. Raw app image for OTA1 at 0x310000 on the 3 MB dual-OTA partition layout. Preserve OTA0 and otadata when flashing manually. No game ROMs included. SHA-256: f5e1ad86966403692f393ed1563aef656bd58a7454b251d7cc0ba188411d7cd7"
