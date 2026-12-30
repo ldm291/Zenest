@@ -1,6 +1,6 @@
 # Zenest
 
-A UI-modified fork of [TamaNest](https://github.com/WavieGotchi/TamaNest) for the Waveshare ESP32-S3 Touch AMOLED 2.16.
+A UI-modified fork of [TamaNest](https://github.com/WavieGotchi/TamaNest) for the Waveshare ESP32-S3 Touch AMOLED 2.16 (No rom)
 
 [Download](https://github.com/ldm291/Zenest/releases/latest) · [USB installation](https://github.com/ldm291/Zenest/tree/v1.19.3#install-over-usb) · [Wi-Fi and SD updates](https://github.com/ldm291/Zenest/tree/v1.19.3#update-zenest)
 
