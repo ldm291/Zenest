@@ -60,7 +60,35 @@ harness += section("static int lum565(uint16_t c) ", "static void theme_cust_sav
 harness += section("static uint16_t native_mid_heading", "static void compose_menu_row")
 harness += section("static bool touch_point(", "static bool text_entry(")
 harness += section("static bool text_entry(", "\n}\n") + "\n}\n"
-harness += section("static void qr_field(", "static void qr_screen(")
+harness += section("static void qr_field(", "static void qr_picture(")
+harness += r'''
+#define IC_WIFI ""
+static const char *xfer_hint;
+static void update_screen(const char *const *parts,int count,const char *hint) {
+    paragraph[0]=0; lines=0; xfer_hint=hint;
+    UiParagraph page={parts,count,0,0};
+    ui_paragraph_page(&page);
+    assert(page.index==count && lines<=8);
+}
+static bool s_qr_visible;
+static int qr_width;
+#define EXT_RAM_BSS_ATTR
+static int qrcodegen_getSize(const uint8_t *qr) {return qr[0];}
+static int qrcodegen_getModule(const uint8_t *qr,int x,int y) {
+    return x>=0 && y>=0 && x<qr[0] && y<qr[0];
+}
+static void ovpic_add(const uint16_t *pixels,int w,int h,int x,int y,int dw,int dh) {
+    assert(w==h && dw==dh && dw%w==0 && x*2+dw>=478 && x*2+dw<=480);
+    assert(y>=s_ax && y+dh<=s_ax+s_area*424/480);
+    for(int i=0;i<h;i++) for(int j=0;j<w;j++)
+        assert(pixels[i*w+j]==((i<4 || j<4 || i>=h-4 || j>=w-4)?65535:0));
+    qr_width=dw;
+}
+static void settings_grid_start(const char *title) {assert(!title);s_mono_count=0;}
+static void settings_grid_present_hint(const char *hint) {xfer_hint=hint;}
+'''
+harness += section("static void qr_picture(", "static void qr_screen(")
+harness += section("static bool xfer_wants_qr(", "static void xfer_run(void);")
 harness += r'''
 static const int *taps;
 static const int *buttons;
@@ -176,6 +204,45 @@ int main(void) {
     assert(!strcmp(s_mono_lines[0].text,"255.255.255.255"));
     assert(!strcmp(s_mono_lines[1].text,"Az05bC"));
     for(int y=0;y<384;++y) native_card_row(row,y,pal);
+    const uint8_t qr_image[]={33};
+    const char *ip="255.255.255.255", *code="000012";
+    assert(!xfer_wants_qr(false,true,0));
+    assert(xfer_wants_qr(false,true,2) && xfer_wants_qr(true,true,0));
+    assert(!xfer_wants_qr(true,true,2) && !xfer_wants_qr(true,false,2));
+    assert(!xfer_wants_qr(false,true,6) && !xfer_wants_qr(false,true,1));
+    xfer_screen(ip,code,qr_image,"Ready to transfer.","",true,false);
+    assert(strstr(paragraph,ip) && strstr(paragraph,code) && !strcmp(xfer_hint,"B:QR C:Stop"));
+    xfer_screen(ip,code,qr_image,"RECEIVING 100%","123456789012345678901234567...",true,false);
+    assert(strstr(paragraph,"100%") && strstr(paragraph,"..."));
+    for(int size=288;size<=480;size+=32) {
+        s_area=size; s_ax=(480-size)/2;
+        for(int n=21;n<=33;n+=4) {
+            uint8_t image[]={(uint8_t)n};
+            xfer_screen(ip,code,image,"","",true,true);
+            assert(!strcmp(xfer_hint,"B:Link") && !s_mono_count && s_qr_visible);
+            assert(qr_width>=size*3/5);
+        }
+    }
+    assert(!s_transfer_link);
+    s_mono_count=1;
+    s_mono_lines[0]=(MonoLine){.text="255.255.255.255",.x=16,.y=156,.scale=1,.ink=2,.advance=12};
+    s_transfer_link=ip;
+    int underlined=0;
+    for(int y=0;y<384;y++) {
+        native_card_row(row,y,pal);
+        if(row[61]==pal[2] && row[62]==pal[2] && row[63]==pal[2] && row[64]==pal[2] && row[65]==pal[2]) {
+            int end=61;
+            while(end<432 && row[end]==pal[2]) ++end;
+            if(end-61==267) ++underlined;
+        }
+    }
+    assert(underlined==2);
+    s_transfer_link=NULL; s_mono_count=0;
+    xfer_screen(ip,code,NULL,"Ready to transfer.","",true,false);
+    assert(!strcmp(xfer_hint,"C:Stop") && strstr(paragraph,code));
+    xfer_screen(ip,code,qr_image,"Wi-Fi connection lost.","Stop and reopen File Transfer.",false,false);
+    assert(!strstr(paragraph,code) && !strstr(paragraph,ip) && !strcmp(xfer_hint,"C:Stop"));
+    lines=0; paragraph[0]=0;
     const char *parts[]={"One\ntwo",NULL,"three",", four","five."};
     UiParagraph msg={parts,5,0,0};
     ui_paragraph_page(&msg);

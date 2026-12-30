@@ -80,6 +80,7 @@
 #include "esp_app_desc.h"
 #include "wifi_update.h"
 #include "file_server.h"
+#include "esp_http_server.h"
 #include "report.h"
 #include "esp_random.h"
 #include "psa/crypto.h"
@@ -1216,6 +1217,7 @@ static uint16_t s_medium_inside = 0xFC71, s_medium_outside = 0xFFFF;
 typedef struct { char text[40]; int16_t x, y; uint8_t scale, ink, advance; bool align_right; } MonoLine;
 static MonoLine s_mono_lines[44];
 static unsigned s_mono_count;
+static const char *s_transfer_link;
 static bool s_keyboard_grid;
 static int s_keyboard_page;
 static int s_keyboard_cur, s_keyboard_pressed;
@@ -1576,6 +1578,15 @@ static __attribute__((noinline, optimize("Os"))) void native_card_row(uint16_t *
             int bottom=48+((idx+1)*ZONE_PITCH*4+2)/5;
             oy=top+(bottom-top-(last-first+1)*unit)/2-first*unit;
         } else oy=(line->y*4+2)/5;
+        if (s_transfer_link && line->scale == 1 && ly >= oy + (last + 1)*unit + 2 &&
+            ly < oy + (last + 1)*unit + 4) {
+            const char *ip = strstr(line->text, s_transfer_link);
+            if (ip) {
+                const int left = 48 + (line->x*4+2)/5 + (int)(ip-line->text)*18;
+                const int right = left + (int)strlen(s_transfer_link)*18 - 3;
+                for (int x = left; x < right && x < 432; ++x) row[x] = pal[2];
+            }
+        }
         int glyph_row=(ly-oy)/unit;
         if(ly<oy || glyph_row>=10) continue;
         unsigned fg=line->ink==254 ? native_heading_ink(pal)
@@ -11802,8 +11813,8 @@ static void settings_grid_start(const char *title)
 {
     s_mono_count=0; s_grid_mark_w=0; s_native_scroll_count=0;
     s_native_progress=-1;
-    s_grid_heading=true; s_grid_sel_y=-1;
-    grid_full_heading(title);
+    s_grid_heading=title!=NULL; s_grid_sel_y=-1;
+    if (title) grid_full_heading(title);
 }
 static void settings_grid_present_hint(const char *hint)
 {
@@ -18539,11 +18550,8 @@ static void qr_field(const char *text, int y)
     *line = (MonoLine){.x=232, .y=y, .scale=0, .ink=2, .advance=12};
     snprintf(line->text, sizeof line->text, "%s", text);
 }
-static void qr_screen(const char *title, const uint8_t *qr, const char *address,
-                      const char *code, const char *l1, const char *l2, const char *hint)
+static void qr_picture(const uint8_t *qr, int left, int top, int extent)
 {
-    vlcd_clear(0);
-    settings_grid_start(title);
     if (qr && qrcodegen_getSize(qr) <= 33) {
         s_qr_visible = true;
         static EXT_RAM_BSS_ATTR uint16_t pixels[41 * 41];
@@ -18552,10 +18560,16 @@ static void qr_screen(const char *title, const uint8_t *qr, const char *address,
         for (int y = 0; y < side; ++y)
             for (int x = 0; x < side; ++x)
                 pixels[y * side + x] = qrcodegen_getModule(qr, x - 4, y - 4) ? 0 : 0xffff;
-        int size = side * (s_area * 5 / 12 / side);
-        ovpic_add(pixels, side, side, s_ax + UI_LEFT * s_area / 480,
-                  s_ax + 72 * s_area / 480, size, size);
+        int size = side * (extent / side);
+        ovpic_add(pixels, side, side, left + (extent - size) / 2, top + (extent - size) / 2, size, size);
     }
+}
+static void qr_screen(const char *title, const uint8_t *qr, const char *address,
+                      const char *code, const char *l1, const char *l2, const char *hint)
+{
+    vlcd_clear(0);
+    settings_grid_start(title);
+    qr_picture(qr, s_ax + UI_LEFT * s_area / 480, s_ax + 72 * s_area / 480, s_area * 5 / 12);
     qr_field(address, 92);
     qr_field(code, 154);
     const char *status[] = {l1, l2};
@@ -19033,12 +19047,31 @@ static void time_run(void)
     time_wait_keys(6);
     net_ui_end();
 }
-/* WI-FI TRANSFER (owner 2026-11-24): the SD card's files in a web browser on the same Wi-Fi (main/file_server.c).
- * The screen shows a QR code of the link (with a new access code), the address and code to type instead, and what
- * the browser is doing. C stops. */
-static void xfer_screen(const char *ip, const char *code, const uint8_t *qr, const char *l1, const char *l2, const char *hint)
+/* File Transfer stays on the same session when switching between text and QR. */
+static bool xfer_wants_qr(bool visible, bool available, uint8_t down)
 {
-    qr_screen(IC_WIFI " WI-FI", qr, ip, code, l1, l2, hint);
+    if (!available || (down & 4)) return false;
+    return visible != ((down & 2) != 0);
+}
+static void xfer_screen(const char *ip, const char *code, const uint8_t *qr,
+                        const char *status, const char *detail, bool available, bool show_qr)
+{
+    if (show_qr && qr) {
+        vlcd_clear(0);
+        settings_grid_start(NULL);
+        const int extent = s_area * 400 / 480;
+        qr_picture(qr, s_ax + (s_area - extent) / 2, s_ax + s_area * 12 / 480, extent);
+        settings_grid_present_hint("B:Link");
+        return;
+    }
+    /* One non-blocking page even with a 15-character IPv4 address. */
+    const char *const parts[] = { "On the same Wi-Fi, open", ip, "and enter code", code, ".", status, detail };
+    const char *const error[] = { status, detail };
+    if (available) {
+        s_transfer_link = ip;
+        update_screen(parts, 7, qr ? "B:QR C:Stop" : "C:Stop");
+        s_transfer_link = NULL;
+    } else update_screen(error, 2, "C:Stop");
 }
 static void xfer_run(void);
 static void wifi_transfer_mode(void)
@@ -19081,16 +19114,22 @@ static void xfer_run(void)
     snprintf(url, sizeof url, "http://%s/?k=%s", ip, code);
     static uint8_t qr[qrcodegen_BUFFER_LEN_FOR_VERSION(4)], tmp[qrcodegen_BUFFER_LEN_FOR_VERSION(4)];
     const bool qok = qrcodegen_encodeText(url, tmp, qr, qrcodegen_Ecc_MEDIUM, 1, 4, qrcodegen_Mask_AUTO, true);
-    if (file_server_start(code) != ESP_OK) {
+    const esp_err_t start_error = file_server_start(code);
+    if (start_error != ESP_OK) {
         wifi_off();
-        const char *const E[2] = { "THE FILE SERVER DID NOT", "START. PLEASE TRY AGAIN." };
-        update_screen(E, 2, "C:BACK");
+        memset(code, 0, sizeof code);
+        const bool low_memory = start_error == ESP_ERR_NO_MEM || start_error == ESP_ERR_HTTPD_ALLOC_MEM ||
+                                start_error == ESP_ERR_HTTPD_TASK;
+        const char *const E[] = { "FILE TRANSFER", low_memory ? "NOT ENOUGH MEMORY." : "SERVER START FAILED.",
+                                  esp_err_to_name(start_error) };
+        update_screen(E, 3, "C:BACK");
         while (!(keys_poll() & 4)) vTaskDelay(pdMS_TO_TICKS(10));
         net_ui_end();
         return;
     }
     ESP_LOGI(TAG, "Wi-Fi transfer on");
-    char last[96] = "", l1[40], l2[56];
+    char last[128] = "", l1[40], l2[56];
+    bool show_qr = false;
     int64_t check_t = 0;
     bool lost = false;
     for (;;) {
@@ -19103,22 +19142,32 @@ static void xfer_run(void)
         }
         fs_status_t st;
         file_server_status(&st);
-        snprintf(l2, sizeof l2, "%s", st.name);
+        snprintf(l2, sizeof l2, "%.27s%s", st.name, strlen(st.name) > 27 ? "..." : "");
 
-        if (lost) { snprintf(l1, sizeof l1, "WI-FI CONNECTION LOST."); snprintf(l2, sizeof l2, "C, THEN OPEN THIS AGAIN."); }
-        else if (st.bad_codes >= 20) { snprintf(l1, sizeof l1, "LOCKED: TOO MANY WRONG"); snprintf(l2, sizeof l2, "CODES. C, THEN TRY AGAIN."); }
-        else if (st.busy && st.total > 0)
+        const bool ready = !lost && st.bad_codes < 20;
+        if (!ready) {
+            snprintf(l1, sizeof l1, "%s", lost ? "Wi-Fi connection lost." : "Too many wrong codes.");
+            snprintf(l2, sizeof l2, "Stop and reopen File Transfer.");
+        } else if (st.busy && st.total > 0)
             snprintf(l1, sizeof l1, "%s %ld%%", st.what, (long)((long long)st.done * 100 / st.total));
         else if (st.what[0]) snprintf(l1, sizeof l1, "%s:", st.what);
-        else if (st.last_us) { snprintf(l1, sizeof l1, "BROWSER CONNECTED."); snprintf(l2, sizeof l2, "STAY ON THIS SCREEN."); }
-        else { snprintf(l1, sizeof l1, "READY. USE A DEVICE ON"); snprintf(l2, sizeof l2, "THE SAME WI-FI."); }
-        char sig[96];
-        snprintf(sig, sizeof sig, "%s|%s", l1, l2);
-        if (strcmp(sig, last)) { snprintf(last, sizeof last, "%s", sig); xfer_screen(ip, code, qok ? qr : NULL, l1, l2, "C:STOP"); }
-        if (keys_poll() & 4) {
+        else {
+            snprintf(l1, sizeof l1, "%s", st.last_us ? "Browser connected." : "Ready to transfer.");
+            l2[0] = 0;
+        }
+        const uint8_t down = keys_poll();
+        show_qr = xfer_wants_qr(show_qr, ready && qok, down);
+        char sig[128];
+        if (show_qr) strcpy(sig, "QR");
+        else snprintf(sig, sizeof sig, "%s|%s", l1, l2);
+        if (strcmp(sig, last)) {
+            snprintf(last, sizeof last, "%s", sig);
+            xfer_screen(ip, code, qok ? qr : NULL, l1, l2, ready, show_qr);
+        }
+        if (down & 4) {
             if (!st.busy) break;
-            const char *const Q[2] = { "A FILE IS STILL BEING", "SENT. STOP ANYWAY?" };
-            update_screen(Q, 2, "B:STOP C:NO");
+            const char *const Q[] = { "A transfer is in progress. Stop it now?" };
+            update_screen(Q, 1, "B:Stop C:Back");
             uint8_t d;
             while (!((d = keys_poll()) & 6)) vTaskDelay(pdMS_TO_TICKS(10));
             if (d & 2) break;

@@ -5,9 +5,9 @@
  * (http://<address>/?k=<code>); the browser then keeps it as a cookie. After 20 wrong codes no more codes are
  * accepted until the session is restarted. The server only runs while the TRANSFER > WI-FI screen is open.
  *
- * Memory: SD writes go from an internal, DMA-capable buffer in whole 4 KB sectors, so the SD driver needs no extra
- * internal memory while Wi-Fi runs (that failed once during the update work). Zenest lends the emulator's memory
- * to Wi-Fi meanwhile (main.c), as for PHONE SETUP. */
+ * Memory: keep the HTTP and transfer stacks and the 8 KB staging buffer in PSRAM.
+ * The SDMMC driver uses its own aligned DMA buffer (sd_dma_attach in main.c)
+ * for non-DMA buffers. Never share that buffer directly with the worker. */
 #include "file_server.h"
 #include <string.h>
 #include <stdio.h>
@@ -30,7 +30,7 @@
 
 static const char *TAG = "Zenest-files";
 #define ROOT "/sdcard"
-#define FBUF 8192                                   /* transfer buffer: 2 SD sectors */
+#define FBUF 8192
 #define MAX_BAD 20
 
 static httpd_handle_t s_srv;
@@ -462,7 +462,7 @@ static esp_err_t do_put(httpd_req_t *r)
         if (n <= 0) { ok = false; break; }
         tries = 0;
         fill += n; got += n;
-        if (fill == FBUF || got == len) {           /* whole sectors from a DMA-capable buffer */
+        if (fill == FBUF || got == len) {           /* batch SD writes, including the final short block */
             if (write(fd, s_buf, fill) != fill) { ok = false; break; }
             fill = 0;
             st_progress(got);
@@ -747,28 +747,31 @@ esp_err_t file_server_share_start(const char *path, const char *token, const cha
     return ESP_OK;
 }
 
+static esp_err_t transfer_fail(const char *step, esp_err_t error)
+{
+    ESP_LOGE(TAG, "File transfer %s failed: %s (internal %u, largest DMA %u, largest PSRAM %u)",
+             step, esp_err_to_name(error), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+    file_server_stop();
+    return error;
+}
+
 esp_err_t file_server_start(const char *code)
 {
-    if (s_srv) return ESP_OK;
+    if (s_srv) return s_worker ? ESP_OK : ESP_ERR_INVALID_STATE;
     memset(&s_st, 0, sizeof s_st);
     snprintf(s_code, sizeof s_code, "%s", code);
-    if (!s_buf) s_buf = heap_caps_malloc(FBUF, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    if (!s_buf) return ESP_ERR_NO_MEM;
+    s_buf = heap_caps_malloc(FBUF, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_buf) return transfer_fail("buffer", ESP_ERR_NO_MEM);
     s_stopping = false;
-    s_jobs = xQueueCreate(4, sizeof(xfer_job_t));  /* made and freed every session (lent memory, see main.c) */
-    if (!s_jobs) { heap_caps_free(s_buf); s_buf = NULL; return ESP_ERR_NO_MEM; }
-    if (xTaskCreate(worker_task, "file_xfer", 8192, NULL, 5, &s_worker) != pdPASS) {   /* internal stack: SD driver */
-        s_worker = NULL; vQueueDelete(s_jobs); s_jobs = NULL; heap_caps_free(s_buf); s_buf = NULL; return ESP_ERR_NO_MEM;
+    s_jobs = xQueueCreate(4, sizeof(xfer_job_t));
+    if (!s_jobs) return transfer_fail("queue", ESP_ERR_NO_MEM);
+    if (xTaskCreateWithCaps(worker_task, "file_xfer", 8192, NULL, 5, &s_worker,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        s_worker = NULL;
+        return transfer_fail("worker", ESP_ERR_NO_MEM);
     }
-    httpd_config_t hc = HTTPD_DEFAULT_CONFIG();
-    hc.max_open_sockets = 7;                         /* lwIP has 10; httpd keeps 3 for itself */
-    hc.lru_purge_enable = true;
-    hc.stack_size = 8192;                            /* internal: it calls the SD card driver */
-    hc.max_uri_handlers = 10;
-    hc.recv_wait_timeout = 15;
-    hc.send_wait_timeout = 15;
-    esp_err_t e = httpd_start(&s_srv, &hc);
-    if (e != ESP_OK) { s_srv = NULL; file_server_stop(); return e; }
     static const httpd_uri_t U[] = {
         { .uri = "/", .method = HTTP_GET, .handler = h_root },
         { .uri = "/api/list", .method = HTTP_GET, .handler = h_list },
@@ -779,7 +782,19 @@ esp_err_t file_server_start(const char *code)
         { .uri = "/api/move", .method = HTTP_POST, .handler = h_move },
         { .uri = "/api/copy", .method = HTTP_POST, .handler = h_copy },
     };
-    for (size_t i = 0; i < sizeof U / sizeof U[0]; i++) httpd_register_uri_handler(s_srv, &U[i]);
+    httpd_config_t hc = HTTPD_DEFAULT_CONFIG();
+    hc.max_open_sockets = 4;
+    hc.lru_purge_enable = true;
+    hc.stack_size = 8192;
+    hc.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    hc.max_uri_handlers = sizeof U / sizeof U[0];
+    hc.recv_wait_timeout = hc.send_wait_timeout = 15;
+    esp_err_t e = httpd_start(&s_srv, &hc);
+    if (e != ESP_OK) { s_srv = NULL; return transfer_fail("HTTP", e); }
+    for (size_t i = 0; i < hc.max_uri_handlers; ++i) {
+        e = httpd_register_uri_handler(s_srv, &U[i]);
+        if (e != ESP_OK) return transfer_fail(U[i].uri, e);
+    }
     ESP_LOGI(TAG, "File server on (internal RAM free %u, largest %u)", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     return ESP_OK;
@@ -794,7 +809,7 @@ void file_server_stop(void)
             if (j.req) httpd_req_async_handler_complete(j.req);
         xQueueSend(s_jobs, &q, pdMS_TO_TICKS(1000));
         for (int i = 0; i < 300 && eTaskGetState(s_worker) != eSuspended; i++) vTaskDelay(pdMS_TO_TICKS(10));
-        vTaskDelete(s_worker);
+        vTaskDeleteWithCaps(s_worker);
         s_worker = NULL;
     }
     if (s_srv) { httpd_stop(s_srv); s_srv = NULL; }

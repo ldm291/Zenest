@@ -2,7 +2,11 @@
 
 Firmware for the Waveshare ESP32-S3 Touch AMOLED 2.16, based on [TamaNest](https://github.com/WavieGotchi/TamaNest).
 
-The source is **Zenest 1.19.0 (Library Backup)**. The web installer still contains 1.16.2. Build from source for the features below.
+The source is **Zenest 1.19.1 (Wi-Fi QR)** for the ESP32-S3 Touch AMOLED 2.16. The [USB test image](test-builds/1.19.1/) is an app image for the matching OTA partition layout. The web installer still contains 1.16.2. Wi-Fi and SD installation require a signed image.
+
+## File Transfer
+
+Open **File Transfer → Wi-Fi** and connect your phone or computer to the same network. Enter the underlined address in a browser and use the six-digit code on the board. Press **B: QR** to scan the link instead. **B: Link** returns to the address without restarting the server. **C** stops sharing.
 
 ## Library and saves
 
