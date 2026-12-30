@@ -92,6 +92,9 @@ Parts of TamaNest are based on the work of other people. Their copyright and lic
 - **Icons of the Connection V3, Tama-Go and Friends** (`main/classic/paramix_icons.h`): the 20x20 icons drawn by
   mameise for Paramix Studio, GNU GPL version 3 or later, used unchanged (Uratama uses the Connection V3 ones, with
   TamaNest's own drawings in two places).
+- **Classic status bars:** the places of the P1 / P2 hunger, happiness and care-mistake values follow the RAM notes of
+  **TamaKit** by SuperCodingBear (https://github.com/SuperCodingBear/tamakit, GNU GPL version 3); only those facts
+  are used, no code. The other toys' places were found by TamaNest.
 - TamaNest's own: the glue and picture (`main/classic_game.c`), the icon art of the other classic toys
   (`main/classic/classic_icons.h`) and skins.
 
@@ -131,9 +134,8 @@ Parts of TamaNest are based on the work of other people. Their copyright and lic
 
 ## Fonts
 
-- **Press Start 2P** by codeman38 (Cody "CodeMan38" Boisclair), SIL Open Font License 1.1 (`main/font_menu.h`, and a
-  cut-down copy for TamaNest's own web pages in `main/font_p2_woff2.c`).
-- **Silkscreen** by Jason Kottke, SIL Open Font License 1.1 (`main/font_small.h`).
+- **Monocraft** by Idrees Hassan, SIL Open Font License 1.1
+  (`main/font_monocraft_grid.h`, `docs/MONOCRAFT-OFL.txt`).
 
 ## Other components
 

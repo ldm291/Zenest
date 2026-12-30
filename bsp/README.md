@@ -11,12 +11,3 @@ used instead of the downloaded one (`override_path` in main/idf_component.yml) b
 - Panel transfers take turns (2026-12-20): the panel IO's `tx_param` / `tx_color` / `rx_param` are wrapped with one
   mutex (`io_serialise`). The screen library's picture strips and TamaNest's own panel commands (wake, sleep,
   brightness) from another task could overlap after a menu wake, and both then waited for the SPI bus for good.
-
-# Board support (Waveshare ESP32-S3-Touch-LCD-1.54)
-
-`bsp/esp32_s3_touch_lcd_1_54` (2026-12-04) is TamaNest's own board support for the 1.54-inch LCD board, with the
-same functions as the AMOLED one. Pins and the panel / backlight / battery set-up follow Waveshare's examples
-(github.com/waveshareteam/ESP32-S3-Touch-LCD-1.54, Apache-2.0); the audio and SD parts follow the AMOLED board
-support above. TamaNest still draws a 480 x 480 screen: the board support keeps a full-size copy and shows it on the
-240 x 240 ST7789 panel at half size (each 2 x 2 block averaged). Touch (CST816S) is read straight from its registers.
-Build: `idf.py -B build-lcd154 -DTAMANEST_BOARD=lcd154 -DSDKCONFIG=sdkconfig.lcd154 build` (binary tamanest_lcd154.bin).

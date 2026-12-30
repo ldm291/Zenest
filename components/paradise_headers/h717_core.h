@@ -67,13 +67,22 @@ bool h717_glacier_hook_filter_ab(H717Machine *machine, bool enable);
 bool h717_hook_bench_available(void);
 bool h717_hook_play_requested(void);
 bool h717_hook_autostart_requested(void);
+bool h717_pram_window_ab(H717Machine *machine, bool enable);
+unsigned h717_pram_window_dispatches(const H717Machine *machine);
 void h717_destroy(H717Machine *machine);
 int h717_step(H717Machine *machine, uint32_t instructions);
 void h717_buttons(H717Machine *machine, uint8_t mask); /* A B C wheel bits 0..3 */
 void h717_dial(H717Machine *machine, int32_t delta);
 bool h717_frame(H717Machine *machine, uint16_t *rgb565_128x128);
+/* Read-only presentation hint. Does not consume dirty state or change guest timing. */
+/* Current display transfer and visibility, for the launcher only. */
+unsigned h717_display_progress(const H717Machine *machine);
+bool h717_frame_due(const H717Machine *machine, uint32_t last_frame, uint64_t elapsed_us);
 size_t h717_uart_rx(H717Machine *machine, const uint8_t *bytes, size_t length);
 size_t h717_uart_tx(H717Machine *machine, uint8_t *bytes, size_t capacity);
+#ifdef ESP_PLATFORM
+void h717_log_execution(const H717Machine *machine);
+#endif
 void h717_stats(H717Machine *machine, H717Stats *stats);
 /* Optional Glacier AOT blocks; disabled by default and guarded by ROM/PRAM. */
 bool h717_glacier_recomp(H717Machine *machine, bool enable);

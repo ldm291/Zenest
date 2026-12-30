@@ -2,6 +2,9 @@
 #ifdef TAMANEST_GAMEPLAY_BENCH
 #include "../components/pix_core/port/pix_machine.h"
 #include "../components/smart_core/port/smart_if.h"
+#ifdef TAMANEST_PIX_AB216
+static bool pix_skip_trial;
+#endif
 static __attribute__((unused)) void gameplay_bench_accessory(const char *path,bool smart)
 {
     int64_t opened=esp_timer_get_time();
@@ -16,7 +19,15 @@ static __attribute__((unused)) void gameplay_bench_accessory(const char *path,bo
     accessory_profile_begin(smart?"Smart":"Pix");
     accessory_audio_reset(true);bool clear=true;
     uint32_t n=0,limit=smart?60:90;int64_t start=esp_timer_get_time();
-    for(;n<limit && esp_timer_get_time()-start<9000000;n++){
+#ifdef TAMANEST_PIX_AB216
+    uint64_t first_submit_us = 0, delay_us = 0;
+    const uint64_t instructions0 = pix_stat(PIX_STAT_INSTRUCTIONS);
+    limit = 90;
+    const int64_t timeout_us = 30000000;
+#else
+    const int64_t timeout_us = 9000000;
+#endif
+    for(;n<limit && esp_timer_get_time()-start<timeout_us;n++){
         unsigned buttons=n%40>=10&&n%40<13?(smart?16:2):0;
         ACC_TIME_START(cstart);
         int rc=smart?smart_session_frame(buttons,frame):pix_session_frame(buttons,frame);
@@ -27,13 +38,39 @@ static __attribute__((unused)) void gameplay_bench_accessory(const char *path,bo
         while((k=smart?smart_session_audio(pcm,256):pix_session_audio(pcm,256))>0)accessory_audio_push(pcm,k);
         ACC_TIME_ADD(audio_us,astart);
         bool present=true;
-#ifdef TAMANEST_PIX_SKIP_UNCHANGED
+#ifdef TAMANEST_PIX_AB216
+        present=smart||clear||!pix_skip_trial||pix_session_picture_changed();
+#elif defined(TAMANEST_PIX_SKIP_UNCHANGED)
         present=smart||clear||pix_session_picture_changed();
 #endif
         if(present&&!accessory_draw_frame(frame,clear)){ok=false;break;}
+#ifdef TAMANEST_PIX_AB216
+        if (present && !first_submit_us) {
+            first_submit_us = esp_timer_get_time() - start;
+            /* The fixture bypasses vlcd_present(), which lights the panel on boot. */
+            if (s_boot_dark) {
+                vTaskDelay(pdMS_TO_TICKS(40));
+                esp_err_t light = bsp_display_brightness_set(s_brightness);
+                if (light == ESP_OK) s_boot_dark = false;
+                printf("PIX216 brightness=%d rc=%d\n", s_brightness, (int)light);
+            }
+        }
+        clear=false;
+        accessory_border_tick();
+        int64_t wait_start = esp_timer_get_time();
+        vTaskDelay(1);
+        delay_us += esp_timer_get_time() - wait_start;
+#else
         clear=false;accessory_border_tick();vTaskDelay(1);
+#endif
     }
     uint64_t wall=esp_timer_get_time()-start,cycles=(smart?sm_cycles():pix_stat(PIX_STAT_CYCLES))-first_cycles;
+#ifdef TAMANEST_PIX_AB216
+    printf("PIX216 first_submit_us=%llu delay_us=%llu instructions=%llu cycles=%llu\n",
+           (unsigned long long)first_submit_us, (unsigned long long)delay_us,
+           (unsigned long long)(pix_stat(PIX_STAT_INSTRUCTIONS) - instructions0),
+           (unsigned long long)cycles);
+#endif
     double guest_s=smart?(double)cycles/48e6:(double)(pix_clock()-guest0)/PIX_TICKS_PER_SECOND;
     uint64_t perf[5];if(smart)smart_session_perf(perf);else pix_session_perf(perf);
     printf("PLAYBENCH STAGES smart=%d cpu_inclusive_us=%llu renderer_us=%llu rom_read_nested_us=%llu rom_misses=%llu\n",smart,(unsigned long long)perf[0],(unsigned long long)perf[1],(unsigned long long)perf[3],(unsigned long long)perf[4]);
@@ -41,7 +78,102 @@ static __attribute__((unused)) void gameplay_bench_accessory(const char *path,bo
     printf("PLAYBENCH RESULT smart=%d ok=%d frames=%u target=%u complete=%d load_us=%llu wall_us=%llu guest_s=%.6f ratio=%.6f path=%s\n",smart,ok,n,limit,n==limit,(unsigned long long)load_us,(unsigned long long)wall,guest_s,wall?guest_s*1e6/wall:0,path);
     if(smart)smart_session_close();else pix_session_close();free(frame);
 }
-#ifdef TAMANEST_PARA_DAMAGE_AB
+#ifdef JQ_FAIRY
+#include "fairy_bench.inc"
+#elif defined(PIX_FULL_TRIAL)
+extern void pix_sys_select(int);
+extern void pix_stream_select(bool);
+static void gameplay_bench_run(void)
+{
+    const char *paths[2];
+    int n=pix_find(paths);
+    size_tables();
+    bsp_display_brightness_set(s_brightness);
+#ifdef PIX_UMULL_TRIAL
+    extern void pix_umull_select(int);
+#ifdef PIX_SAMPLE
+    const unsigned px_runs=1;
+#elif defined(PIX_BRANCH_TRIAL)
+    const unsigned px_runs=8;
+#else
+    const unsigned px_runs=6;
+#endif
+    for(int i=0;i<n;i++) for(unsigned j=0;j<px_runs;j++) {
+        if (!strcasestr(paths[i],"party")) continue;
+        px_round=j/2+1;
+        px_mode=(j&1)^(px_round==2);
+        pix_sys_select(1);
+        pix_stream_select(false);
+#ifdef PIX_BRANCH_TRIAL
+        extern void pix_branch_select(int);
+#ifndef PIX_SAMPLE
+        /* Two no-input controls after the three timed pairs. */
+        if (j>=6) px_round=0;
+#endif
+        pix_umull_select(1);
+#ifdef PIX_FETCH_TRIAL
+        extern void pix_fetch_select(int);
+        pix_branch_select(1);
+#if PIX_V2_RAM || PIX_V2_SHIFT
+        extern void pix_v2_select(int);
+        pix_fetch_select(1);
+#if PIX_REGIONS
+        extern void pix_regions_select(int);
+        pix_v2_select(1);
+#if PIX_NR
+        extern void pix_nr_select(unsigned);
+        pix_nr_select(px_mode);
+        pix_regions_select(1);
+#elif defined(PIX_SAMPLE)
+        pix_regions_select(1);
+#else
+        pix_regions_select(px_mode);
+#endif
+#elif defined(PIX_SAMPLE)
+        pix_v2_select(1);
+#else
+        pix_v2_select(px_mode);
+#endif
+#elif defined(PIX_SAMPLE)
+        pix_fetch_select(1);
+#else
+        pix_fetch_select(px_mode);
+#endif
+#else
+        pix_branch_select(px_mode);
+#endif
+#else
+        pix_umull_select(px_mode);
+#endif
+#else
+    for(int i=0;i<n;i++) for(unsigned j=0;j<9;j++) {
+        px_round=j/3+1;
+        px_mode=px_round==2?2-j%3:j%3;
+        pix_sys_select(px_mode!=0);
+        pix_stream_select(px_mode==2);
+#endif
+        printf("PXRUN game=%d round=%u mode=%u\n",i,px_round,px_mode);
+        accessory_play(paths[i],false);
+#if PIX_REGIONS
+        extern void pix_regions_counts(unsigned *);
+        unsigned folded[4];
+        pix_regions_counts(folded);
+#if PIX_NR
+        extern unsigned pix_nr_count(void);
+        printf("PXCONTEXT ticks=%u\n",pix_nr_count());
+#endif
+        printf("PXFOLD norm=%u unpack=%u enter=%u leave=%u\n",folded[0],folded[1],folded[2],folded[3]);
+#endif
+#ifdef PIX_SAMPLE
+        extern void pix_sample_report(void);
+        pix_sample_report();
+#endif
+    }
+    puts("THDONE");
+}
+#elif defined(H717_THUMB_BENCH)
+#include "thumb_bench.inc"
+#elif defined(TAMANEST_PARA_DAMAGE_AB)
 #ifdef H717_REGION_AB
 #include "region_bench.inc"
 #else
@@ -60,7 +192,7 @@ static void gameplay_bench_paradise(const char *path, int trial, bool damage)
     int64_t begin=esp_timer_get_time();FILE *rom=fopen(path,"rb");struct stat st;uint8_t header[64];ParadiseAdapter core={0};uint16_t *frame=NULL;bool ok=false;
     if(!rom||fstat(fileno(rom),&st)||fread(header,1,64,rom)!=64)goto done;
     if(!paradise_adapter_create(&core,paradise_read,rom,st.st_size))goto done;
-    uint32_t id=(uint32_t)header[16]|((uint32_t)header[17]<<8)|((uint32_t)header[18]<<16)|((uint32_t)header[19]<<24);char save[96];snprintf(save,sizeof save,"/sdcard/saves/Paradise/%08lx.sav",(unsigned long)id);FILE *f=fopen(save,"rb");
+    uint32_t id=(uint32_t)header[16]|((uint32_t)header[17]<<8)|((uint32_t)header[18]<<16)|((uint32_t)header[19]<<24);char save[96];paradise_save_path(id, ".sav", save, sizeof save, false);FILE *f=fopen(save,"rb");
     bool saved=f!=NULL;
     if(f){if(!fseek(f,0,SEEK_END)){long len=ftell(f);uint8_t*b=len>0&&len<=1048576?heap_caps_malloc(len,MALLOC_CAP_SPIRAM):NULL;if(b&&!fseek(f,0,SEEK_SET)&&fread(b,1,len,f)==(size_t)len)ok=paradise_adapter_restore_save(&core,b,len);free(b);}fclose(f);if(!ok)goto done;}
     frame=heap_caps_calloc(16384,2,MALLOC_CAP_SPIRAM);if(!frame)goto done;
@@ -131,7 +263,7 @@ static void gameplay_bench_run(void)
 {
     esp_pm_lock_handle_t lock=NULL;esp_pm_config_t pm={.max_freq_mhz=240,.min_freq_mhz=240,.light_sleep_enable=false};
     if(esp_pm_configure(&pm)!=ESP_OK||esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX,0,"playbench",&lock)!=ESP_OK||esp_pm_lock_acquire(lock)!=ESP_OK){puts("PLAYBENCH PM_FAIL");return;}
-    colour_workspace_release();s_emu_running=true;esp_lv_adapter_set_dummy_draw(s_disp,true);accessory_shell_image("");
+    colour_workspace_release();s_emu_running=true;esp_lv_adapter_set_dummy_draw(s_disp,true);size_tables();
     static char para[24][192];
     if(paradise_find(para,NULL)){
         for(int i=0;i<6;i++)gameplay_bench_paradise(para[0],i,true);
@@ -146,7 +278,7 @@ static void gameplay_bench_paradise(const char *path)
     int64_t begin=esp_timer_get_time();FILE *rom=fopen(path,"rb");struct stat st;uint8_t header[64];ParadiseAdapter core={0};uint16_t *frame=NULL;bool ok=false;
     if(!rom||fstat(fileno(rom),&st)||fread(header,1,64,rom)!=64)goto done;
     if(!paradise_adapter_create(&core,paradise_read,rom,st.st_size))goto done;
-    uint32_t id=(uint32_t)header[16]|((uint32_t)header[17]<<8)|((uint32_t)header[18]<<16)|((uint32_t)header[19]<<24);char save[96];snprintf(save,sizeof save,"/sdcard/saves/Paradise/%08lx.sav",(unsigned long)id);FILE *f=fopen(save,"rb");
+    uint32_t id=(uint32_t)header[16]|((uint32_t)header[17]<<8)|((uint32_t)header[18]<<16)|((uint32_t)header[19]<<24);char save[96];paradise_save_path(id, ".sav", save, sizeof save, false);FILE *f=fopen(save,"rb");
     if(f){if(!fseek(f,0,SEEK_END)){long len=ftell(f);uint8_t*b=len>0&&len<=1048576?heap_caps_malloc(len,MALLOC_CAP_SPIRAM):NULL;if(b&&!fseek(f,0,SEEK_SET)&&fread(b,1,len,f)==(size_t)len)ok=paradise_adapter_restore_save(&core,b,len);free(b);}fclose(f);if(!ok)goto done;}
     frame=heap_caps_calloc(16384,2,MALLOC_CAP_SPIRAM);if(!frame)goto done;
     uint64_t load=esp_timer_get_time()-begin;H717Stats first={0},last={0};h717_stats(core.machine,&first);last=first;
@@ -166,10 +298,24 @@ static void gameplay_bench_run(void)
 {
     esp_pm_lock_handle_t lock=NULL;esp_pm_config_t pm={.max_freq_mhz=240,.min_freq_mhz=240,.light_sleep_enable=false};
     if(esp_pm_configure(&pm)!=ESP_OK||esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX,0,"playbench",&lock)!=ESP_OK||esp_pm_lock_acquire(lock)!=ESP_OK){puts("PLAYBENCH PM_FAIL");return;}
-    colour_workspace_release();s_emu_running=true;esp_lv_adapter_set_dummy_draw(s_disp,true);accessory_shell_image("");
-    const char*paths[2];int count=pix_find(paths);for(int i=0;i<count;i++)gameplay_bench_accessory(paths[i],false);
+    colour_workspace_release();s_emu_running=true;esp_lv_adapter_set_dummy_draw(s_disp,true);size_tables();
+    const char*paths[2];int count=pix_find(paths);
+#ifdef TAMANEST_PIX_AB216
+    /* Three pairs per ROM. Reopen the same save for each replay. */
+    for (int pair = 0; pair < 3; ++pair) {
+        for (int game = 0; game < count; ++game) {
+            for (int run = 0; run < 2; ++run) {
+                pix_skip_trial = (pair + game + run) % 2;
+                printf("PIX216 pair=%d skip=%d rom=%s\n", pair, pix_skip_trial, paths[game]);
+                gameplay_bench_accessory(paths[game], false);
+            }
+        }
+    }
+#else
+    for(int i=0;i<count;i++)gameplay_bench_accessory(paths[i],false);
     count=smart_find(paths,NULL);for(int i=0;i<count;i++)gameplay_bench_accessory(paths[i],true);
     static char para[24][192];count=paradise_find(para,NULL);if(count)gameplay_bench_paradise(para[0]);
+#endif
     accessory_audio_reset(false);skin_shell_free();s_emu_running=false;esp_lv_adapter_set_dummy_draw(s_disp,false);esp_pm_lock_release(lock);esp_pm_lock_delete(lock);
     puts("PLAYBENCH DONE");
 }

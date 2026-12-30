@@ -142,8 +142,15 @@ bool smart_session_restore(FILE *f)
         if (i >= SMART_PAGES || (!first && i <= previous)) return false;
         first = false;
         previous = i;
-        void *page = (fl_tbl[i] ? fl_tbl[i] : fl_load(i));
-        if (!page || !(running && !failed) || fread(page, 1, 4096, f) != 4096) return false;
+        /* The save already supplies the complete page. Keep existing
+         * addresses stable and avoid rereading the same data from SD. */
+        uint16_t *page = fl_tbl[i];
+        if (!page) page = sm_alloc(4096);
+        if (!page || fread(page, 1, 4096, f) != 4096) {
+            if (!fl_tbl[i]) free(page);
+            return false;
+        }
+        fl_tbl[i] = page;
     }
     return false;
 }

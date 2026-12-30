@@ -303,37 +303,21 @@ customElements.whenDefined("ewt-no-port-picked-dialog").then(() => {
   };
 });
 
-/* 5. Board check (2026-12-05). Both boards have the same chip and show up the same over USB, so the page cannot tell
- *    them apart by itself - but an installed TamaNest says which board it was made for (its project name in the app
- *    description at image offset 0x20: "tamanest" = AMOLED 2.16, "tamanest_lcd154" = LCD 1.54). Right after ESP Web
- *    Tools has connected (its flashId step, before anything is erased or written) both app slots are read; if only
- *    the OTHER board's TamaNest is there, the user is asked before installing. Nothing found (a new board): no check. */
-const BOARDS = { tamanest: "AMOLED 2.16", tamanest_lcd154: "LCD 1.54" };
-let tnChosen = "";                                 /* project name of the build behind the button that was pressed */
-document.addEventListener("click", (ev) => {
-  const b = ev.target && ev.target.closest && ev.target.closest("esp-web-install-button");
-  if (b) tnChosen = /lcd154/.test(b.getAttribute("manifest") || "") ? "tamanest_lcd154" : "tamanest";
-}, true);
+/* Reject devices that identify themselves as the retired board before writing. */
 class TnWrongBoard extends Error {}
 async function boardCheck(ld) {
-  if (!tnChosen || !ld.readFlash) return;
-  const found = [];
-  for (const base of [0x10000, 0x210000]) {        /* ota_0, ota_1 */
+  if (!ld.readFlash) return;
+  for (const base of [0x10000, 0x310000, 0x210000]) {
     let d;
-    try { d = await ld.readFlash(base + 0x20, 80); } catch (e) { console.warn("TamaNest: board check skipped", e); return; }
-    if (!d || d.length < 80 || ((d[0] | d[1] << 8 | d[2] << 16 | d[3] << 24) >>> 0) !== 0xABCD5432) continue;
-    let n = "";
-    for (let i = 48; i < 80 && d[i]; i++) n += String.fromCharCode(d[i]);
-    if (BOARDS[n]) found.push(n);
+    try { d = await ld.readFlash(base + 0x20, 80); }
+    catch (e) { console.warn("Zenest: board check skipped", e); return; }
+    if (!d || d.length < 80 ||
+        ((d[0] | d[1] << 8 | d[2] << 16 | d[3] << 24) >>> 0) !== 0xABCD5432) continue;
+    let project = "";
+    for (let i = 48; i < 80 && d[i]; i++) project += String.fromCharCode(d[i]);
+    if (project === "tamanest_lcd154")
+      throw new TnWrongBoard("This device has LCD 1.54 firmware. Zenest requires AMOLED 2.16.");
   }
-  console.log("TamaNest: installed on this device:", found.length ? found.join(", ") : "no TamaNest", "| chosen:", tnChosen);
-  if (!found.length || found.includes(tnChosen)) return;
-  const have = BOARDS[found[0]], want = BOARDS[tnChosen];
-  const ok = window.confirm(`This device has TamaNest for the ${have} board, but you chose the ${want} version.\n\n` +
-    `The wrong version will not show a picture (installing the right one fixes it).\n\n` +
-    `Press OK to install the ${want} version anyway, or Cancel to stop.`);
-  if (!ok) throw new TnWrongBoard(`Stopped: this looks like a ${have} board. Nothing was changed. ` +
-                                  `The device will restart by itself in a moment. Then close this window and use the ${have} install button.`);
 }
 {
   let ld0;

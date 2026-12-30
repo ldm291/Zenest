@@ -1,6 +1,7 @@
 // ARMv7-M (Cortex-M3 class, Thumb-2) interpreter for the Tamagotchi Pix PC core.
 // One instruction costs one cycle. Faults are not delivered to the program: the run stops and the host looks.
 #include "arm_core.h"
+#include "../../thumb_shared/alu.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -150,7 +151,7 @@ static inline uint8_t *wptr_fast(uint32_t a, uint32_t size) {
 
 // A page that does not exist yet is read through a page of zeros; writing to it goes the slow way, which creates it.
 // Both pages here are constants (in flash on the board, not in RAM); nothing writes through them.
-static const uint8_t zero_page[4096];
+const uint8_t pix_zero_page[4096] = {0};
 
 // Instructions come from one page for long stretches: the page of the last fetch is kept apart from the cache. When it
 // is empty it points at a page of BKPT at 0xFFFFF000, so a jump there stops the run as BKPT (not as a bus error).
@@ -171,7 +172,7 @@ static uint8_t *page_of(uint32_t a, int *kind, int *area) {
         Tlb *e = &tlb[TLB_IX(a)];
         if (e->p && e->rtag != pg) COUNT(ARM_COUNT_EVICT);      // another page was here
 
-        e->p = p ? p : (uint8_t *)zero_page; e->rtag = pg;
+        e->p = p ? p : (uint8_t *)pix_zero_page; e->rtag = pg;
         e->wtag = (*kind == ARMMEM_RAM && !(pg + 4096 > watch_lo && pg < watch_hi)) ? pg : (((TLB_IX(a) + 1) & (TLB_N - 1)) << 12);
     }
     return p;
@@ -626,9 +627,9 @@ other:
 // ---------------------------------------------------------------- arithmetic helpers
 
 static inline uint32_t add_c(uint32_t a, uint32_t b, uint32_t cin, uint32_t setf) {
-    uint32_t r = a + b + cin;                   // 32-bit only: the carry out is r < a, or r == a with a carry in
-    if (setf) { cpu.c = cin ? r <= a : r < a; cpu.v = (~(a ^ b) & (a ^ r)) >> 31; cpu.n = r; cpu.z = r; }
-    return r;
+    ThumbSum sum = thumb_add_c(a, b, cin);
+    if (setf) { cpu.c = sum.carry; cpu.v = sum.overflow; NZ(sum.value); }
+    return sum.value;
 }
 
 // type 0 LSL, 1 LSR, 2 ASR, 3 ROR, 4 RRX. An amount of 0 leaves value and carry alone.
@@ -6647,7 +6648,71 @@ static inline int fast_dp(uint32_t op, uint32_t s, uint32_t rd, uint32_t rn, uin
 
 // The 32-bit forms of the fast path (as exec32), a function of their own so that the 16-bit loop keeps its values in
 // registers: the next pc, or 1 = the general way (nothing done).
-__attribute__((noinline)) static uint32_t fast32(uint32_t pc, uint32_t op, uint32_t h2) {
+#if defined(ESP_PLATFORM) && defined(__XTENSA__) && defined(TAMANEST_PIX_HOT)
+#define PIX_HOT(name) __attribute__((section(".iram1.pix_" #name)))
+#else
+#define PIX_HOT(name)
+#endif
+#if PIX_V2_RAM || PIX_V2_SHIFT
+#ifdef PIX_SYS_AB
+static int px_v2;
+void pix_v2_select(int enabled) { px_v2=enabled; }
+#else
+#define px_v2 1
+#endif
+#endif
+#if PIX_V2_SHIFT
+/* Hot non-S ADD.W and MOV.W aliases, LSL only. Check all register
+ * restrictions before committing. No PC, SP, carry or IT effects. */
+static inline int pix_shifted(uint32_t *r,uint32_t op,uint32_t h)
+{
+    unsigned rn=op&15,rd=(h>>8)&15,rm=h&15;
+    if ((h&0x8030) || rd>=13 || rm>=13 ||
+        !(((op&0xfff0)==0xeb00 && rn<13) || op==0xea4f)) return 0;
+    unsigned shift=((h>>12)&7)*4+((h>>6)&3);
+    r[rd]=(op==0xea4f ? 0 : r[rn])+(r[rm]<<shift);
+    return 1;
+}
+#endif
+#if PIX_V2_RAM
+/* Only ordinary, already mapped memory. All alignment, TLB, write-watch,
+ * SP/PC, page-split and writeback conflicts leave the general path intact. */
+static inline int pix_block_transfer(uint32_t *r, uint32_t op, uint32_t h)
+{
+    unsigned rn=op&15;
+    if (rn>=13) return 0;
+    if ((op&0xfff0)==0xe9d0) {
+        unsigned rt=h>>12, rd=(h>>8)&15;
+        if (rt>=13 || rd>=13 || rt==rd) return 0;
+        uint32_t a=r[rn]+4*(h&255);
+        if (a&3) return 0;
+        const uint8_t *p=ptr(a,8);
+        if (!p) return 0;
+        uint32_t lo=LD32(p),hi=LD32(p+4);
+        r[rt]=lo; r[rd]=hi;
+        return 1;
+    }
+    unsigned form=op&0xfff0;
+    if ((form!=0xe8b0 && form!=0xe920) || (h&0xa000) || (h>>rn&1) || !(h&(h-1))) return 0;
+    unsigned n=0;
+    for(unsigned mask=h;mask;mask&=mask-1) ++n;
+    uint32_t base=r[rn],bytes=4*n;
+    if (base&3) return 0;
+    if (form==0xe8b0) {
+        const uint8_t *p=ptr(base,bytes);
+        if (!p) return 0;
+        for(unsigned mask=h;mask;mask&=mask-1,p+=4) r[__builtin_ctz(mask)]=LD32(p);
+        r[rn]=base+bytes;
+    } else {
+        uint8_t *p=wptr_fast(base-bytes,bytes);
+        if (!p) return 0;
+        for(unsigned mask=h;mask;mask&=mask-1,p+=4) ST32(p,r[__builtin_ctz(mask)]);
+        r[rn]=base-bytes;
+    }
+    return 1;
+}
+#endif
+PIX_HOT(wide) __attribute__((noinline)) static uint32_t fast32(uint32_t pc, uint32_t op, uint32_t h2) {
     uint32_t *r = cpu.r, rn = op & 15, rd = (h2 >> 8) & 15, rt = h2 >> 12, rm = h2 & 15, c, a, b, x, npc = pc + 4;
     uint8_t *q;
     do {
@@ -6700,6 +6765,9 @@ __attribute__((noinline)) static uint32_t fast32(uint32_t pc, uint32_t op, uint3
                             if (!fast_dp((op >> 5) & 15, (op >> 4) & 1, rd, rn, b, c)) goto general;
                             break;
                         }
+#if PIX_V2_RAM
+                        if (px_v2 && pix_block_transfer(r,op,h2)) break;
+#endif
                         if (op == 0xe92d && !(h2 & 0xa000)) {   // PUSH.W (no PC, no SP), all in one page
                             uint32_t k = 0;
                             for (uint32_t t = h2; t; t &= t - 1) k++;
@@ -6783,6 +6851,107 @@ general:
 
 // 1 = the pc fast_run gave back was reached in order (the instruction before it went on to the next one), so the filter of
 // special pcs need not be asked about it (arm_run asks only where control arrives otherwise).
+#ifdef PIX_SYS_AB
+#if PIX_FAST_BRANCH || PIX_FAST_CC
+static int pix_branch_on;
+void pix_branch_select(int on) { pix_branch_on=on; }
+#endif
+static int pix_sys_on;
+void pix_sys_select(int on) { pix_sys_on=on; }
+#if PIX_FAST_UMULL
+#ifdef __XTENSA__
+static uint64_t px_fast_cc,px_fast_calls,px_umulls;
+static inline uint32_t px_stamp(void) {
+    uint32_t cc;
+    __asm__ volatile("rsr.ccount %0" : "=a"(cc) :: "memory");
+    return cc;
+}
+void pix_dispatch_metrics(uint64_t *v) {
+    v[0]=px_fast_cc; v[1]=px_fast_calls; v[2]=px_umulls;
+    v[3]=counts[ARM_COUNT_FAST]; v[4]=counts[ARM_COUNT_GENERAL];
+    v[5]=counts[ARM_COUNT_SLOW];
+    v[6]=counts[ARM_COUNT_IPAGE]; v[7]=counts[ARM_COUNT_IPAGE_HIT];
+    v[8]=counts[ARM_COUNT_EVICT]; v[9]=counts[ARM_COUNT_PAGE_OF];
+}
+#endif
+static int pix_umull_on;
+void pix_umull_select(int on) { pix_umull_on=on; }
+#endif
+#endif
+#ifdef PIX_SAMPLE
+/* Diagnostic image only. Attribute dispatch-to-dispatch time including
+ * transitions to the originating instruction. Never used for timed A/B. */
+#include <stdio.h>
+static uint32_t ps_tick, ps_start, ps_idx, ps_n[80];
+static uint64_t ps_cc[80];
+/* Distinguish Thumb-2 transfers from shifted ALU, plus guest stack locality.
+ * Only active during the diagnostic replay. Never touch the memory bus here. */
+static uint32_t ps_stack[3];
+#include "pix_edges.inc"
+static inline void ps_finish(uint32_t pc)
+{
+    if (ps_idx) {
+        uint32_t elapsed=px_stamp()-ps_start;
+        ps_cc[ps_idx]+=elapsed; px_record(pc,elapsed);
+        ++ps_n[ps_idx];
+        ps_idx=0;
+    }
+}
+#define ps_end() ps_finish(UINT32_MAX)
+#define ps_begin(op,at) ps_start_at(op,at,PC_NOW)
+static inline void ps_start_at(uint32_t op,const uint8_t *at,uint32_t pc)
+{
+    ps_finish(pc);
+    if (++ps_tick % 251u) return;
+    ps_idx=op==0x4770 ? 33 : op==0xe8bd ? 34 : op==0xe92d ? 35 :
+        (op&0xf800)==0xf000 && (LD16(at+2)&0x9000)==0x9000 ? 36 :
+        op==0xf380 ? 37 : op==0xf3bf ? 38 : 1+(op>>11);
+    if (ps_idx==30) {
+        if ((op&0xfc00)==0xe800)
+            ps_idx=(op&0x200) ? 56+((op>>5)&15) : 40+((op>>5)&15);
+        else ps_idx=72+((op>>7)&7);
+    }
+    uint32_t page=cpu.r[13]&~4095u;
+    ++ps_stack[page==0x18014000?0:page==0x30010000?1:2];
+    px_from=pc; px_wide=ps_idx==36;
+    ps_start=px_stamp();
+}
+void pix_sample_report(void)
+{
+    for(unsigned i=1;i<80;i++){
+        if(ps_n[i]) printf("PXOP bucket=%u n=%u cc=%llu\n",i,ps_n[i],(unsigned long long)ps_cc[i]);
+        ps_cc[i]=ps_n[i]=0;
+    }
+    printf("PXSTACK main=%u process=%u other=%u\n",ps_stack[0],ps_stack[1],ps_stack[2]);
+    memset(ps_stack,0,sizeof ps_stack);
+    ps_tick=0; px_report_edges();
+}
+#else
+#define ps_begin(op,at) ((void)0)
+#define ps_end() ((void)0)
+#endif
+/* Xtensa -Os puts LD16 in flash. Instruction pages always have room
+ * for both halfwords here (offset <= 4092). Keep the odd-address path
+ * for non-aligned backing storage. No change to data/MMIO or page tags. */
+#if PIX_FETCH_INLINE && defined(__GNUC__)
+#ifdef PIX_SYS_AB
+static int pix_fetch_on;
+void pix_fetch_select(int on) { pix_fetch_on = on; }
+#endif
+static inline __attribute__((always_inline)) uint32_t pix_fetch16(const uint8_t *p)
+{
+#ifdef PIX_SYS_AB
+    if (!pix_fetch_on) return LD16(p);
+#endif
+    if (__builtin_expect(((uintptr_t)p & 1u) != 0, 0)) return ld16_unaligned(p);
+    return *(const u16a *)p;
+}
+#else
+#define pix_fetch16 LD16
+#endif
+#if PIX_REGIONS
+#include "pix_regions.inc"
+#endif
 static uint32_t fast_seq;
 
 // The fast loop, threaded: each form ends in the dispatch of the next instruction. Its values (the instruction's host
@@ -6790,7 +6959,7 @@ static uint32_t fast_seq;
 // where a form needs it. Going on in order tests only the countdown and the page end; a taken branch also asks the filter.
 // IT blocks go the general way to their end. Returns the next pc, plus 1 when arm_run should go round its loop (budget,
 // attention, a special pc) rather than take the instruction there the general way; the countdown comes back in left.
-__attribute__((noinline)) static uint32_t fast_run(uint32_t pc, uint32_t n, uint32_t itg, const uint8_t *ipp) {
+PIX_HOT(dispatch) __attribute__((noinline)) static uint32_t fast_run(uint32_t pc, uint32_t n, uint32_t itg, const uint8_t *ipp) {
     static const void *const T[32] = {
         &&f_lsl, &&f_lsr, &&f_asr, &&f_addsub, &&f_movs, &&f_cmp, &&f_adds, &&f_subs,
         &&f_alu, &&f_ldrlit, &&f_gen, &&f_gen, &&f_str, &&f_ldr, &&f_strb, &&f_ldrb,
@@ -6802,7 +6971,7 @@ __attribute__((noinline)) static uint32_t fast_run(uint32_t pc, uint32_t n, uint
     uint8_t *q;
 #define PC_NOW ((uint32_t)((uintptr_t)p + delta))
 #define HOST(a) ((const uint8_t *)((uintptr_t)(a) - delta))
-#define DISPATCH() do { op = LD16(p); goto *T[op >> 11]; } while (0)
+#define DISPATCH() do { op = pix_fetch16(p); ps_begin(op,p); goto *T[op >> 11]; } while (0)
 #define SEQ(sz) do { p += (sz); if (!--n || p > pend) goto step_end; DISPATCH(); } while (0)
 #define JUMP(t, sz) do { x = (t); goto jump_##sz; } while (0)
     d = pc - itg;
@@ -6810,30 +6979,20 @@ __attribute__((noinline)) static uint32_t fast_run(uint32_t pc, uint32_t n, uint
     pend = ipp + 4092;
     p = ipp + d;
     delta = (uintptr_t)itg - (uintptr_t)ipp;
+#if PIX_NR && PIX_REGIONS
+    if (pc==0x330 || pc==0x334 || pc==0x358) goto region_target;
+#endif
     DISPATCH();
 
-f_lsl:                                                  // LSL imm (imm 0: MOVS, carry unchanged)
-    a = r[(op >> 3) & 7]; x = (op >> 6) & 31;
-    if (x) { cpu.c = (a >> (32 - x)) & 1; a <<= x; }
-    r[op & 7] = a; NZ(a); SEQ(2);
-f_lsr:                                                  // LSR imm (0 = 32)
-    a = r[(op >> 3) & 7]; x = (op >> 6) & 31;
-    if (x) { cpu.c = (a >> (x - 1)) & 1; a >>= x; } else { cpu.c = a >> 31; a = 0; }
-    r[op & 7] = a; NZ(a); SEQ(2);
-f_asr:                                                  // ASR imm (0 = 32)
-    a = r[(op >> 3) & 7]; x = (op >> 6) & 31;
-    if (x) { cpu.c = (a >> (x - 1)) & 1; a = (uint32_t)((int32_t)a >> x); }
-    else { cpu.c = a >> 31; a = (uint32_t)((int32_t)a >> 31); }
-    r[op & 7] = a; NZ(a); SEQ(2);
-f_addsub:
-    a = r[(op >> 3) & 7]; b = (op >> 6) & 7;
-    if (!(op & 0x400)) b = r[b];
-    r[op & 7] = (op & 0x200) ? add_c(a, ~b, 1, 1) : add_c(a, b, 0, 1);
-    SEQ(2);
-f_movs: a = op & 0xff; r[(op >> 8) & 7] = a; NZ(a); SEQ(2);
-f_cmp: add_c(r[(op >> 8) & 7], ~(op & 0xff), 1, 1); SEQ(2);
-f_adds: x = (op >> 8) & 7; r[x] = add_c(r[x], op & 0xff, 0, 1); SEQ(2);
-f_subs: x = (op >> 8) & 7; r[x] = add_c(r[x], ~(op & 0xff), 1, 1); SEQ(2);
+#define TH_C(v) (cpu.c = (v))
+#define TH_NZ(v) NZ(v)
+#define TH_ADD(a,b,c) add_c(a,b,c,1)
+#define TH_NEXT() SEQ(2)
+#include "../../thumb_shared/pix_alu.inc"
+#undef TH_NEXT
+#undef TH_ADD
+#undef TH_NZ
+#undef TH_C
 f_alu:
     if (!(op & 0x400)) {
         x = op & 7; a = r[x]; b = r[(op >> 3) & 7];
@@ -6921,12 +7080,87 @@ f_misc:
 f_bcc:
     x = (op >> 8) & 15;
     if (x >= 14) goto f_gen;
+#if PIX_FAST_CC
+    /* Avoid callx8 to flash for the common conditions. Keep the normal
+     * taken-branch transition, including the special-PC guard. */
+    if (x<8
+#ifdef PIX_SYS_AB
+        && pix_branch_on
+#endif
+       ) {
+        uint32_t test = x<2 ? FZ() : x<4 ? cpu.c : x<6 ? FN() : cpu.v;
+        if (!!test == (x&1)) SEQ(2);
+    } else if (!cond_ok(x)) SEQ(2);
+    JUMP(PC_NOW + 4 + (uint32_t)((int32_t)(int8_t)op * 2), 2);
+#else
     if (cond_ok(x)) JUMP(PC_NOW + 4 + (uint32_t)((int32_t)(int8_t)op * 2), 2);
     SEQ(2);
+#endif
 f_b: JUMP(PC_NOW + 4 + (uint32_t)(((int32_t)(op << 21)) >> 20), 2);
 f_32:
+#if PIX_V2_SHIFT
+    if (px_v2 && (op==0xea4f || (op&0xfff0)==0xeb00) &&
+        pix_shifted(r,op,pix_fetch16(p+2))) SEQ(4);
+#endif
+#if PIX_FAST_BRANCH
+    /* fast32's B.W/BL only. JUMP still checks the budget, special
+     * destinations, page tags and the sequential fall-through case. */
+    if ((op & 0xf800u) == 0xf000u
+#ifdef PIX_SYS_AB
+        && pix_branch_on
+#endif
+       ) {
+        uint32_t h = pix_fetch16(p+2);
+        if ((h & 0x9000u) == 0x9000u) {
+            uint32_t sign = (op >> 10) & 1u;
+            uint32_t off = (sign << 24) | ((1u ^ sign ^ ((h >> 13) & 1u)) << 23)
+                         | ((1u ^ sign ^ ((h >> 11) & 1u)) << 22)
+                         | ((op & 1023u) << 12) | ((h & 2047u) << 1);
+            uint32_t base = PC_NOW + 4;
+            if (h & 0x4000u) r[14] = base | 1u;
+            JUMP(base + ((off ^ 0x1000000u) - 0x1000000u), 4);
+        }
+    }
+#endif
+#if PIX_FAST_UMULL
+    /* Only non-special registers. Read both sources before writing either
+     * destination. Like exec32, UMULL leaves APSR alone and costs one tick. */
+    if ((op & 0xfff0u) == 0xfba0u
+#ifdef PIX_SYS_AB
+        && pix_umull_on
+#endif
+       ) {
+        uint32_t h = pix_fetch16(p+2), lo=h>>12, hi=(h>>8)&15, rn=op&15, rm=h&15;
+        if (!(h&0xf0) && rn<13 && rm<13 && lo<13 && hi<13 && lo!=hi) {
+#if defined(PIX_SYS_AB) && defined(__XTENSA__)
+            ++px_umulls;
+#endif
+            uint64_t product = (uint64_t)r[rn]*r[rm];
+            r[lo]=(uint32_t)product;
+            r[hi]=(uint32_t)(product>>32);
+            SEQ(4);
+        }
+    }
+#endif
+#if PIX_FAST_SYS
+    /* The existing exec32 treats barriers as one cycle with no side effect.
+     * IT blocks never enter this label. Leave MSR to general if IRQ pending. */
+    if ((op == 0xf3bf || op == 0xf380)
+#ifdef PIX_SYS_AB
+        && pix_sys_on
+#endif
+       ) {
+        uint32_t h2 = pix_fetch16(p+2);
+        if (op == 0xf3bf && (h2 == 0x8f4f || h2 == 0x8f5f || h2 == 0x8f6f))
+            SEQ(4);
+        if (op == 0xf380 && h2 == 0x8811 && !irq_any()) {
+            cpu.basepri = r[0] & 255;
+            SEQ(4);
+        }
+    }
+#endif
     pc = PC_NOW;
-    x = fast32(pc, op, LD16(p + 2));
+    x = fast32(pc, op, pix_fetch16(p + 2));
     if (x == 1) goto general;
     JUMP(x, 4);
 
@@ -6947,7 +7181,24 @@ special:                                                // arrived otherwise tha
         }
     }
     p = HOST(pc);
-    if ((uintptr_t)(pend - p) > 4092) goto newpage;
+    if (((uintptr_t)pend - (uintptr_t)p) > 4092) goto newpage;
+#if PIX_REGIONS
+region_target:
+    /* The fixed entries and their whole signatures fit one page.
+     * The local PC must refer to this exact page, including after newpage. */
+    if ((pc-0xa89cu<=0x88u || pc-0x4e12u<=0x38u
+#if PIX_NR
+         || pc==0x330 || pc==0x334 || pc==0x358
+#endif
+        ) && n>=7) {
+        unsigned span=pix_region(pc,p,n);
+        if (span) {
+            n-=span&255u;
+            p+=span>>8;
+            if (!n) goto step_end;
+        }
+    }
+#endif
     DISPATCH();
 
 step_end:                                               // went on in order: the countdown ran out, or the page ends
@@ -6961,13 +7212,16 @@ newpage: {                                              // another instruction p
         itag = pc & ~0xfffu; ip = c->p; pend = c->p + 4092;
         delta = (uintptr_t)itag - (uintptr_t)c->p;
         p = c->p + (pc & 0xfff);
+#if PIX_REGIONS
+        if (!seq) goto region_target;
+#endif
         DISPATCH(); }
 
 f_gen:
     pc = PC_NOW;
 general: {                                              // one instruction the general way, as arm_run does it
         uint32_t op2 = 0, pass = 1, wide = (op >> 11) >= 0x1d, it = cpu.itstate, size = wide ? 4 : 2;
-        if (wide) op2 = LD16(p + 2);
+        if (wide) op2 = pix_fetch16(p + 2);
         cur = pc; left = --n; gen++;
         if (it) { pass = (uint32_t)cond_ok(it >> 4); cpu.itstate = (it & 7) ? (it & 0xe0) | ((it << 1) & 0x1f) : 0; }
         r[15] = pc + size;
@@ -6980,11 +7234,12 @@ general: {                                              // one instruction the g
         if (!seq && FILT(pc)) goto out;
         seq = 0;
         p = HOST(pc);
-        if ((uintptr_t)(pend - p) > 4092) goto newpage;
-        if (cpu.itstate) { op = LD16(p); goto general; }     // the rest of an IT block the general way
+        if (((uintptr_t)pend - (uintptr_t)p) > 4092) goto newpage;
+        if (cpu.itstate) { op = pix_fetch16(p); ps_begin(op,p); goto general; }     // the rest of an IT block the general way
         DISPATCH(); }
 
 out:
+    ps_end();
 #undef PC_NOW
 #undef HOST
 #undef DISPATCH
@@ -6996,6 +7251,9 @@ out:
 }
 #endif
 
+#ifdef ARM_FAST
+PIX_HOT(run)
+#endif
 int arm_run(uint64_t cycles) {
     uint64_t end = cpu.cycles + cycles;
     cpu.stop = 0;
@@ -7051,7 +7309,14 @@ int arm_run(uint64_t cycles) {
 #ifdef ARM_FAST
         {                                       // the fast path (fast_run)
             uint32_t back;
+#if PIX_FAST_UMULL && defined(PIX_SYS_AB) && defined(__XTENSA__)
+            uint32_t cc_before=px_stamp();
+#endif
             pc = fast_run(pc, n, itg, ipp);
+#if PIX_FAST_UMULL && defined(PIX_SYS_AB) && defined(__XTENSA__)
+            px_fast_cc+=(uint32_t)(px_stamp()-cc_before);
+            ++px_fast_calls;
+#endif
             n = left; back = pc & 1; pc &= ~1u;
             itg = itag; ipp = ip;               // fast_run may have moved to another instruction page
             cpu.r[15] = pc;

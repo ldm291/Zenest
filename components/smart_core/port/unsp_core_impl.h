@@ -152,7 +152,14 @@ int unsp_irq_takeable(UnspCore *c)
     return !((c->ine == 0 && c->irq == 1) || c->pri <= (uint32_t)line || !c->enable_irq);
 }
 /* ---- ALU ---- */
-static UNSP_HOT UNSP_INL int basic_alu(UnspCore *c, unsigned op0, uint32_t *lres, uint16_t *r0, uint16_t *r1, uint32_t *r2, int update)
+/* Extended addressing modes reuse this ALU. Duplicating it in each
+ * decoder costs flash and displaces the IRQ handler from the I-cache. */
+#if SMART_V2
+#define SM_SHARED __attribute__((noinline))
+#else
+#define SM_SHARED UNSP_HOT UNSP_INL
+#endif
+static SM_SHARED int basic_alu(UnspCore *c, unsigned op0, uint32_t *lres, uint16_t *r0, uint16_t *r1, uint32_t *r2, int update)
 {
     switch (op0) {
     case 0x00: *lres = *r0 + *r1; if (update) update_nzsc(c, *lres, *r0, *r1); break;
@@ -251,10 +258,10 @@ static UNSP_HOT UNSP_INL void execute_remaining(UnspCore *c, uint16_t op)
     }
 }
 
-static UNSP_HOT UNSP_INL void execute_jumps(UnspCore *c, uint16_t op)
+/* Shared by single-step and page-local execution. */
+static UNSP_HOT UNSP_INL int unsp_branch_taken(unsigned op0, uint32_t sr)
 {
-    unsigned op0 = (op >> 12) & 15, op1 = (op >> 6) & 7; uint32_t imm = op & 0x3f; int take = 0;
-    uint32_t sr = SR;
+    int take = 0;
     switch (op0) {
     case 0: take = !(sr & U_C); break;
     case 1: take = (sr & U_C) != 0; break;
@@ -271,8 +278,16 @@ static UNSP_HOT UNSP_INL void execute_jumps(UnspCore *c, uint16_t op)
     case 12: take = ((sr & U_N) >> 9) == ((sr & U_S) >> 7); break;
     case 13: take = ((sr & U_N) >> 9) != ((sr & U_S) >> 7); break;
     case 14: take = 1; break;
-    default: unknown(c, op); return;
+    default: return 0;
     }
+    return take;
+}
+
+static UNSP_HOT UNSP_INL void execute_jumps(UnspCore *c, uint16_t op)
+{
+    unsigned op0 = (op >> 12) & 15, op1 = (op >> 6) & 7; uint32_t imm = op & 0x3f;
+    if (op0==15) { unknown(c, op); return; }
+    int take = unsp_branch_taken(op0, SR);
     if (take) { c->cycles += 4; add_lpc(c, (op1 == 0) ? (int32_t)imm : -(int32_t)imm); } else c->cycles += 2;
 }
 
@@ -287,7 +302,7 @@ static UNSP_HOT UNSP_INL void do_mul(UnspCore *c, uint16_t op)
     uint32_t l = mulx((uint16_t)c->r[opa], (op >> 8) & 1, (uint16_t)c->r[opb], (op >> 12) & 1);
     c->r[U_R4] = l >> 16; c->r[U_R3] = (uint16_t)l;
 }
-static UNSP_HOT UNSP_INL void do_muls(UnspCore *c, uint16_t op, unsigned size)
+static SM_SHARED void do_muls(UnspCore *c, uint16_t op, unsigned size)
 {
     unsigned rd = (op >> 9) & 7, rs = op & 7; int sd = (op >> 8) & 1, ss = (op >> 12) & 1;
     uint32_t rdv = c->r[rd] & 0xffff, rsv = c->r[rs] & 0xffff; int64_t lres = 0; uint16_t values[16];
@@ -314,7 +329,7 @@ static UNSP_HOT UNSP_INL void divq(UnspCore *c)
     c->r[U_R3] = (uint16_t)c->divq_dividend; c->divq_bit--;
 }
 
-static UNSP_HOT UNSP_INL void bitop_mem_or_reg(UnspCore *c, int mem, uint32_t addr, int regidx, unsigned bitop, unsigned offset)
+static SM_SHARED void bitop_mem_or_reg(UnspCore *c, int mem, uint32_t addr, int regidx, unsigned bitop, unsigned offset)
 {
     uint16_t orig = mem ? rd16(c, addr) : (uint16_t)c->r[regidx];
     SR &= ~U_Z; SR |= ((orig >> offset) & 1) ? 0 : U_Z;
@@ -642,7 +657,17 @@ static UNSP_HOT uint64_t fast_run_verified(UnspCore *c, uint32_t count, uint64_t
     return k;
 }
 #endif
+#if SMART_V2 && !defined(UNSP_FAST) && !defined(UNSP_TR)
+#include "smart_exec.inc"
+#else
+#define SM_REFERENCE 1
+#endif
+#if SM_REFERENCE || SMART_DIFFERENTIAL
+#if !SM_REFERENCE
+static __attribute__((noinline)) uint64_t sm_reference_run(UnspCore *c, uint32_t count, uint64_t limit)
+#else
 UNSP_IRAM uint64_t unsp_run_lim(UnspCore *c, uint32_t count, uint64_t limit)
+#endif
 {
     uint32_t n = 0; c->stop = 0; c->limit = limit;
     while (n < count && c->cycles < limit && !c->stop) {
@@ -702,6 +727,16 @@ UNSP_IRAM uint64_t unsp_run_lim(UnspCore *c, uint32_t count, uint64_t limit)
     c->instr += n; unsp_n_interp += n;
     return n;
 }
+#endif
+#if !SM_REFERENCE
+UNSP_IRAM uint64_t unsp_run_lim(UnspCore *c, uint32_t count, uint64_t limit)
+{
+#if SMART_DIFFERENTIAL
+    if (!sm_executor) return sm_reference_run(c,count,limit);
+#endif
+    return sm_execute(c,count,limit);
+}
+#endif
 UNSP_IRAM uint64_t unsp_run(UnspCore *c, uint32_t count) { return unsp_run_lim(c, count, ~0ull); }
 #ifndef UNSP_FAST
 int unsp_fast_init(UnspCore *c, int enable) { (void)c; (void)enable; return 0; }

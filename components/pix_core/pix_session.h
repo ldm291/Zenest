@@ -21,3 +21,6 @@ bool pix_session_pet_stage(uint16_t *id, uint8_t *stage);
 
 /* CPU wall, renderer wall, reserved, ROM miss wall, ROM miss count. */
 void pix_session_perf(uint64_t out[5]);
+
+/* File reads, prefetch hits and bytes returned since open. */
+void pix_session_io(uint32_t *reads, uint32_t *hits, uint32_t *bytes);

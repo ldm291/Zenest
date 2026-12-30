@@ -84,6 +84,35 @@ TRI int t_alu(UnspCore *c, TrRegs *t, unsigned op0, uint32_t *lres, uint16_t *r0
     return 1;
 }
 
+/* Shared with the page-local executor. The four-bit shift buffer is
+ * architectural state, including for compare/test without a destination. */
+TRI uint16_t t_shift_operand(UnspCore *c, uint32_t value, unsigned form, unsigned mode)
+{
+    uint32_t sh;
+    if (form == 4 || (form == 5 && (mode & 4))) {
+        sh = (value << 4) | c->sb;
+        if (form == 4 && (sh & 0x80000)) sh |= 0xf00000;
+        sh >>= mode - 3;
+        c->sb = sh & 15;
+        return (uint16_t)(sh >> 4);
+    }
+    sh = (c->sb << 16) | value;
+    if (form == 5) {
+        sh <<= mode + 1;
+        c->sb = (sh >> 16) & 15;
+        return (uint16_t)sh;
+    }
+    sh = (sh << 4) | c->sb;
+    if (mode & 4) {
+        sh >>= mode - 3;
+        c->sb = sh & 15;
+    } else {
+        sh <<= mode + 1;
+        c->sb = (sh >> 20) & 15;
+    }
+    return (uint16_t)(sh >> 4);
+}
+
 /* the "remaining" group (ALU ops with the addressing forms, push, pop except reti): e0 = the extension word when the form has one */
 TRI void t_rem_k(UnspCore *c, TrRegs *t, uint16_t op, uint16_t e0, unsigned lv, const unsigned op0, const unsigned op1)
 {
@@ -125,22 +154,10 @@ TRI void t_rem_k(UnspCore *c, TrRegs *t, uint16_t op, uint16_t e0, unsigned lv, 
         case 1: r0 = (uint16_t)RR(opb); r1 = e0; break;
         case 2: r0 = (uint16_t)RR(opb); r2 = e0; if (op0 != 0x0d) r1 = t_rd(c, r2); break;
         case 3: r1 = r0; r0 = (uint16_t)RR(opb); r2 = e0; break;
-        default: {
-                        uint32_t sh = (RR(opb) << 4) | c->sb;
-            if (sh & 0x80000) sh |= 0xf00000;
-            sh >>= (opn - 3); c->sb = sh & 0x0f; r1 = (uint16_t)(sh >> 4);
-            break; }
+        default: r1=t_shift_operand(c,RR(opb),op1,opn); break;
         }
         break;
-    case 5:
-                if (opn & 4) { uint32_t sh = ((RR(opb) << 4) | c->sb) >> (opn - 3); c->sb = sh & 0x0f; r1 = (uint16_t)(sh >> 4); }
-        else { uint32_t sh = ((c->sb << 16) | RR(opb)) << (opn + 1); c->sb = (sh >> 16) & 0x0f; r1 = (uint16_t)sh; }
-        break;
-    case 6: {
-                uint32_t sh = (((c->sb << 16) | RR(opb)) << 4) | c->sb;
-        if (opn & 4) { sh >>= (opn - 3); c->sb = sh & 0x0f; } else { sh <<= (opn + 1); c->sb = (sh >> 20) & 0x0f; }
-        r1 = (uint16_t)(sh >> 4);
-        break; }
+    case 5: case 6: r1=t_shift_operand(c,RR(opb),op1,opn); break;
     case 7: r2 = op & 0x3f; r1 = t_rd(c, r2); break;
     default: break;
     }

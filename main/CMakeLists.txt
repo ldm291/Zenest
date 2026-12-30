@@ -19,26 +19,32 @@ set(TN_PMMINI_SOURCES
     "${PM}/libretro/libretro-common/time/rtime.c" "${PM}/libretro/libretro-common/vfs/vfs_implementation.c"
     "${PM}/pmmini_core.c")
 idf_build_get_property(_tn_board TAMANEST_BOARD)
-if(_tn_board STREQUAL "lcd154")
-    set(TN_BSP esp32_s3_touch_lcd_1_54)
-else()
-    set(TN_BSP esp32_s3_touch_amoled_2_16)
-endif()
+set(TN_BSP esp32_s3_touch_amoled_2_16)
 idf_component_register(
-    SRCS "main.c" "gif_out.c" "gif_in.c" "mix_air.c" "mix_now.c" "wg_panel.c" "rtc_pcf85063.c" "battery_axp2101.c" "wifi_update.c" "file_server.c" "png_out.c" "font_p2_woff2.c" "dlc.c" "t18_bench.c" "t18_game.c" "t18_ble.c" "t18_nest_link.c" "tn4u_ble.c" "battery_lcd154.c" "classic_game.c" "classic/mini191x.c" "classic/v3/v3cpu.c" "classic/ura/vintage_uracpu.c" "classic/t7/t7.c" "classic/t7/t7_cpu.c" "classic/t7/t7_memory.c" "classic/t7/t7_eeprom.c" "classic/t7/t7_sound.c" "classic/t7/figure_data.c" "classic/t7/tn_t7_port.c" "classic/friends_link.c" "classic/cls_pet.c" "classic/dpower/dpower_port.cpp" "classic/devil/devil_bridge.cpp" ${TN_PMMINI_SOURCES} "skin_img.c" "jpg_thumb.c" "motion.c" "irlink.c" "food_rom.c"
+    SRCS "main.c" "report.c" "gif_out.c" "gif_in.c" "mix_air.c" "mix_now.c" "wg_panel.c" "rtc_pcf85063.c" "battery_axp2101.c" "wifi_update.c" "file_server.c" "png_out.c" "dlc.c" "t18_bench.c" "t18_game.c" "t18_ble.c" "t18_nest_link.c" "tn4u_ble.c" "classic_game.c" "classic/mini191x.c" "classic/v3/v3cpu.c" "classic/ura/vintage_uracpu.c" "classic/t7/t7.c" "classic/t7/t7_cpu.c" "classic/t7/t7_memory.c" "classic/t7/t7_eeprom.c" "classic/t7/t7_sound.c" "classic/t7/figure_data.c" "classic/t7/tn_t7_port.c" "classic/friends_link.c" "classic/cls_pet.c" "classic/dpower/dpower_port.cpp" "classic/devil/devil_bridge.cpp" ${TN_PMMINI_SOURCES} "skin_img.c" "jpg_thumb.c" "motion.c" "irlink.c" "food_rom.c"
     INCLUDE_DIRS "."
     LDFRAGMENTS "classic.lf"
     PRIV_REQUIRES spi_flash sdmmc
     REQUIRES dmc ${TN_BSP} paradise_adapter lvgl__lvgl espressif__esp_tinyusb pix_core smart_core tama_core t18_core fatfs esp_timer esp_partition nvs_flash esp_driver_gpio perfmon esp_pm esp_driver_usb_serial_jtag app_update esp_wifi esp_netif esp_event esp_http_client mbedtls esp_http_server dns_server bt esp_adc
 )
+option(TAMANEST_PIX_DUAL "Run Pix guest on S3 core 1 with a back buffer" OFF)
+if(TAMANEST_PIX_DUAL AND _tn_board STREQUAL "amoled")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE TAMANEST_PIX_DUAL=1)
+endif()
 option(TAMANEST_PIX_SKIP_UNCHANGED "Skip unchanged Pix game-area transfers" OFF)
 if(TAMANEST_PIX_SKIP_UNCHANGED)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE TAMANEST_PIX_SKIP_UNCHANGED=1)
 endif()
 
+# 2026-12-28 crash reports: our hook runs inside ESP-IDF's crash handler first (main/report.c)
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
+
 # Developer build (battery diary, flash-save records, traces) without editing main.c: idf.py -DTAMANEST_DEV=1 ...
 if(TAMANEST_DEV)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE TL_DEVLOG=1)
+endif()
+if(TAMANEST_CRASHTEST)   # 2026-12-28: one-time crash report test (crashes on purpose, then prints crash.txt)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE TL_CRASHTEST=1)
 endif()
 if(TAMANEST_MPTEST)   # 2026-12-05: one-time memory protection test at start-up (must end in a protection fault)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE TL_MPTEST=1)
@@ -58,6 +64,9 @@ target_compile_options(
 )
 if(TAMANEST_AUTOTEST)   # 2026-12-03: starts roms/on_magic_en.bin by itself, presses C every 1.5 s (with and without screen updates), no save
     target_compile_definitions(${COMPONENT_LIB} PRIVATE TL_AUTOTEST=${TAMANEST_AUTOTEST})
+endif()
+if(TAMANEST_TOURQUICK)   # 2026-12-29: memory tour (AUTOTEST 10) with only one Meets/On game + CHECK ONLINE
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE TL_TOUR_QUICK=1)
 endif()
 if(TAMANEST_MENUSHOT)   # 2026-12-07: README screenshots - a menu shown unchanged for 3 s is printed over USB (MSHOT lines)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE TL_MENUSHOT=1)
@@ -80,6 +89,13 @@ target_include_directories(${COMPONENT_LIB} PRIVATE "${PM}/source" "${PM}/resour
 set_source_files_properties(${TN_PMMINI_SOURCES} PROPERTIES COMPILE_DEFINITIONS "__LIBRETRO__;MINX_AUDIOFREQ=44100;MINX_AUDIOINC=184969"
     COMPILE_OPTIONS "-Wno-error;-O2")
 
+if(TAMANEST_H717_STEP_IRAM OR TAMANEST_H717_SCHED_IRAM)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE TAMANEST_H717_INTERNAL_RESERVE=1)
+endif()
+option(TAMANEST_PARA_AB "Run a read-only Paradise comparison before showing Home" OFF)
+if(TAMANEST_PARA_AB)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE TAMANEST_PARA_AB=1)
+endif()
 option(TAMANEST_ACCESSORY_PROFILE "Measure accessory gameplay stages" OFF)
 if(TAMANEST_ACCESSORY_PROFILE)
  target_compile_definitions(${COMPONENT_LIB} PRIVATE TAMANEST_ACCESSORY_PROFILE=1)
@@ -87,6 +103,9 @@ endif()
 
 idf_build_get_property(_gameplay_bench TAMANEST_GAMEPLAY_BENCH)
 if(_gameplay_bench)
+ if(TAMANEST_PIX_AB216 AND _tn_board STREQUAL "amoled")
+   target_compile_definitions(${COMPONENT_LIB} PRIVATE TAMANEST_PIX_AB216=1)
+ endif()
  option(TAMANEST_PARA_DAMAGE_AB "Run dedicated Paradise strip comparison" OFF)
  if(TAMANEST_PARA_DAMAGE_AB)
    target_compile_definitions(${COMPONENT_LIB} PRIVATE TAMANEST_PARA_DAMAGE_AB=1)
@@ -110,4 +129,134 @@ endif()
 
 if(TAMANEST_UI_TRACE AND TAMANEST_UI_TRACE_REGIONS)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE TAMANEST_UI_TRACE_REGIONS=1)
+endif()
+
+if(TAMANEST_THUMB_BENCH)
+    if(NOT _gameplay_bench OR NOT _tn_board STREQUAL "amoled" OR NOT EXISTS "${TAMANEST_THUMB_SCENE}")
+        message(FATAL_ERROR "Thumb trials require the read-only AMOLED gameplay bench and a scene checkpoint")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_THUMB_BENCH=1)
+    target_add_binary_data(${COMPONENT_LIB} "${TAMANEST_THUMB_SCENE}" BINARY RENAME_TO thumb_scene)
+endif()
+if(TAMANEST_THUMB_BENCH AND TAMANEST_THUMB_BOOT_ONLY)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_THUMB_BOOT_ONLY=1)
+endif()
+
+if(TAMANEST_THUMB_BENCH AND TAMANEST_GLACIER_CFG AND TAMANEST_PIX_FAST_SYS)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE REGION_TRIAL=1)
+endif()
+
+if(TAMANEST_PIX_FULL_TRIAL)
+    if(NOT _gameplay_bench OR TAMANEST_THUMB_BENCH OR NOT TAMANEST_PIX_FAST_SYS OR NOT TAMANEST_PIX_STREAM OR NOT TAMANEST_PIX_DUAL OR NOT _tn_board STREQUAL "amoled")
+        message(FATAL_ERROR "Full Pix trials require guarded AMOLED build, dual, stream and fast sys")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PIX_FULL_TRIAL=1)
+endif()
+
+if(TAMANEST_THUMB_BENCH AND TAMANEST_GLACIER_CFG AND TAMANEST_CFG_PALETTE AND TAMANEST_PIX_FAST_SYS)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE REGION_EXTENDED=1)
+endif()
+
+if(TAMANEST_THUMB_BENCH AND TAMANEST_GLACIER_CFG AND TAMANEST_CFG_PALETTE AND TAMANEST_PIX_FAST_SYS AND TAMANEST_CFG_BOOT AND TAMANEST_CFG_COLOR)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE SPEED_TRIAL=1)
+    if(TAMANEST_CFG_ADDRESS)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE ADDRESS_TRIAL=1)
+    endif()
+endif()
+
+if(TAMANEST_PIX_FULL_TRIAL AND TAMANEST_PIX_FAST_UMULL)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PIX_UMULL_TRIAL=1)
+    if(TAMANEST_PIX_FAST_BRANCH OR TAMANEST_PIX_FAST_CC)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE PIX_BRANCH_TRIAL=1)
+    endif()
+endif()
+
+if(TAMANEST_NEXT_TRIAL)
+    if(NOT (TAMANEST_THUMB_BENCH AND _gameplay_bench AND TAMANEST_GLACIER_CFG AND TAMANEST_CFG_PALETTE AND TAMANEST_PIX_FAST_SYS AND TAMANEST_CFG_BOOT AND TAMANEST_CFG_COLOR AND TAMANEST_CFG_ADDRESS AND TAMANEST_NEXT_BOOT AND TAMANEST_NEXT_RGB AND TAMANEST_NEXT_DISPATCH AND _tn_board STREQUAL "amoled"))
+        message(FATAL_ERROR "Next trial requires protected AMOLED speed benchmark and all regions")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_NEXT_TRIAL=1)
+endif()
+
+if(TAMANEST_PIX_SAMPLE AND TAMANEST_PIX_FULL_TRIAL AND TAMANEST_PIX_FAST_UMULL AND (TAMANEST_PIX_FAST_BRANCH OR TAMANEST_PIX_FAST_CC))
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PIX_SAMPLE=1)
+endif()
+
+if(TAMANEST_BLOCK_TRIAL)
+    if(NOT (TAMANEST_NEXT_TRIAL AND TAMANEST_BLOCK_LINK AND TAMANEST_CFG_UNPACK))
+        message(FATAL_ERROR "Block comparison requires the guarded H717 benchmark and both candidates")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_BLOCK_TRIAL=1)
+    if(TAMANEST_LINK_PAIRS)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_LINK_PAIRS=1)
+    endif()
+endif()
+
+if(TAMANEST_PIX_FETCH_INLINE AND TAMANEST_PIX_FULL_TRIAL)
+    if(NOT TAMANEST_PIX_FAST_CC OR NOT TAMANEST_PIX_FAST_UMULL OR TAMANEST_PIX_FAST_BRANCH)
+        message(FATAL_ERROR "Pix fetch comparison requires UMULL+CC and no fast B.W")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PIX_FETCH_TRIAL=1)
+endif()
+
+if(TAMANEST_V2_TRIAL)
+    if(NOT (TAMANEST_BLOCK_TRIAL AND TAMANEST_THUMB_BENCH AND TAMANEST_NEXT_TRIAL AND TAMANEST_GAMEPLAY_BENCH))
+        message(FATAL_ERROR "V2 matrix requires the guarded checkpoint bench")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_V2_TRIAL=1)
+endif()
+
+if(TAMANEST_V2_INNER AND TAMANEST_V2_TRIAL)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_V2_INNER=1)
+endif()
+
+if(TAMANEST_PIX_V2_RAM AND TAMANEST_BOARD STREQUAL "amoled")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PIX_V2_RAM=1)
+endif()
+
+if(TAMANEST_PIX_V2_SHIFT AND TAMANEST_BOARD STREQUAL "amoled")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PIX_V2_SHIFT=1)
+endif()
+
+if(TAMANEST_PIX_REGIONS AND TAMANEST_BOARD STREQUAL "amoled")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PIX_REGIONS=1)
+endif()
+
+if(TAMANEST_BOARD STREQUAL "amoled")
+    if(TAMANEST_JQ_CHAIN AND TAMANEST_GLACIER_CFG)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_JQ_CHAIN=1)
+    endif()
+    if(TAMANEST_GROUP_READ)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_GROUP_READ=1)
+    endif()
+    if(TAMANEST_JQ_TRIAL AND TAMANEST_THUMB_BENCH AND TAMANEST_V2_TRIAL AND TAMANEST_V2_INNER)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_JQ_TRIAL=1)
+        if(TAMANEST_JQ_NEON)
+            target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_JQ_NEON=1)
+        endif()
+    endif()
+endif()
+
+if(TAMANEST_JQ_FAIRY AND _gameplay_bench AND TAMANEST_BOARD STREQUAL "amoled")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE JQ_FAIRY=1)
+    # With the normal menu removed these callbacks are only referenced
+    # from the later t18_core archive. Keep the production implementations.
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,-u,tg18_link_ir_fast,-u,tg18_link_out")
+endif()
+
+if(TAMANEST_NR_PROFILE AND TAMANEST_JQ_TRIAL AND TAMANEST_GAMEPLAY_BENCH
+   AND TAMANEST_THUMB_BENCH AND TAMANEST_V2_TRIAL AND TAMANEST_V2_INNER)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_NR_PROFILE=1)
+endif()
+
+if(TAMANEST_NR AND TAMANEST_GLACIER_CFG AND TAMANEST_BOARD STREQUAL "amoled")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_NR=1)
+endif()
+
+if(TAMANEST_PIX_NR AND TAMANEST_PIX_REGIONS AND TAMANEST_BOARD STREQUAL "amoled")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PIX_NR=1)
+endif()
+
+if(TAMANEST_NR AND TAMANEST_JQ_TRIAL AND TAMANEST_THUMB_BENCH)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE H717_NR_PLAYER=$<BOOL:${TAMANEST_NR_PLAYER}>)
 endif()

@@ -8,9 +8,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "esp_wifi.h"
+#include "esp_timer.h"
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
@@ -20,8 +22,8 @@
 #include "esp_mac.h"
 #include "nvs.h"
 #include "psa/crypto.h"
+#include "mbedtls/bignum.h"
 #include "lwip/sockets.h"
-#include "font_p2_woff2.h"
 #include "dns_server.h"
 #include <sys/time.h>
 #include "freertos/FreeRTOS.h"
@@ -70,7 +72,23 @@ static esp_err_t base_init(void)                     /* network stack + event lo
 }
 
 bool g_wifi_lean;
-esp_err_t wifi_on(void)
+/* Scan runs without TCP traffic. Limit the static DMA footprint separately
+ * from connecting, and leave the normal boot warm-up configuration intact. */
+static void wifi_buffer_budget(wifi_init_config_t *cfg, bool scan)
+{
+    size_t dma = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (!scan && !g_wifi_lean && dma >= 70000) return;
+    int tx = scan ? 2 : dma < 48000 ? 4 : 6;
+    if (cfg->static_tx_buf_num > tx) cfg->static_tx_buf_num = tx;
+    if (scan || dma < 48000) {
+        if (cfg->mgmt_sbuf_num > 8) cfg->mgmt_sbuf_num = 8;
+        if (cfg->rx_mgmt_buf_num > 3) cfg->rx_mgmt_buf_num = 3;
+    }
+    ESP_LOGI(TAG, "Wi-Fi buffers: scan=%d DMA free=%u tx=%d rx_mgmt=%d",
+             scan, (unsigned)dma, cfg->static_tx_buf_num, cfg->rx_mgmt_buf_num);
+}
+
+static esp_err_t station_start(bool scan)
 {
     if (s_on) return ESP_OK;
     if (mix_now_busy()) return ESP_ERR_INVALID_STATE;
@@ -84,12 +102,7 @@ esp_err_t wifi_on(void)
     if (!s_netif) return ESP_ERR_NO_MEM;
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     cfg.nvs_enable = false;                          /* we keep the network ourselves; no extra NVS writes */
-    /* Menu stacks now leave too little contiguous internal RAM for the
-     * default 16 fixed TX buffers. Preserve a small working radio budget. */
-    cfg.static_tx_buf_num = 3;
-    cfg.rx_mgmt_buf_num = 2;
-    cfg.mgmt_sbuf_num = 6;
-    cfg.cache_tx_buf_num = 8;
+    wifi_buffer_budget(&cfg, scan);
     esp_err_t e = esp_wifi_init(&cfg);
     if (e != ESP_OK) {
         ESP_LOGE(TAG,"[R03] esp_wifi_init: %s",esp_err_to_name(e));
@@ -111,6 +124,11 @@ esp_err_t wifi_on(void)
     return ESP_OK;
 }
 
+esp_err_t wifi_on(void)
+{
+    return station_start(false);
+}
+
 void wifi_off(void)
 {
     if (!s_on) return;
@@ -126,14 +144,14 @@ void wifi_off(void)
 
 int wifi_scan(wifi_ap_t *out, int max)
 {
-    if (!s_on && wifi_on() != ESP_OK) return -1;
+    if (!s_on && station_start(true) != ESP_OK) return -1;
     wifi_scan_config_t sc = { .show_hidden = false };
     esp_err_t e=esp_wifi_scan_start(&sc,true);
     if (e!=ESP_OK) { ESP_LOGW(TAG,"[R03] Wi-Fi scan: %s",esp_err_to_name(e)); return -1; }
     uint16_t n=0;
     if (esp_wifi_scan_get_ap_num(&n)!=ESP_OK) { esp_wifi_clear_ap_list(); return -1; }
     if (n == 0) return 0;
-    wifi_ap_record_t *rec = calloc(n, sizeof *rec);
+    wifi_ap_record_t *rec = heap_caps_calloc(n, sizeof *rec, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!rec) { esp_wifi_clear_ap_list(); return -1; }
     if (esp_wifi_scan_get_ap_records(&n,rec)!=ESP_OK) { free(rec); esp_wifi_clear_ap_list(); return -1; }
     int k = 0;
@@ -395,7 +413,7 @@ esp_err_t wifi_peer_prepare(void)
     if (s_on || s_portal) return ESP_ERR_INVALID_STATE;
     return base_init();
 }
-static wifi_ap_t s_pnets[16];
+static EXT_RAM_BSS_ATTR wifi_ap_t s_pnets[16];
 static int s_pn;
 static volatile int s_phones;
 static volatile bool s_got;
@@ -427,20 +445,19 @@ static void send_esc(httpd_req_t *r, const char *t)  /* text into the page, HTML
 
 static const char PAGE_TOP[] =
     "<!doctype html><html lang=en><head><meta charset=utf-8>"
-    "<meta name=viewport content=\"width=device-width,initial-scale=1\"><title>TamaNest Wi-Fi setup</title>"
+    "<meta name=viewport content=\"width=device-width,initial-scale=1\"><title>Zenest Wi-Fi setup</title>"
     "<link rel=icon href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'%3E%3Crect width='16' height='16' rx='3' fill='%23a8d47c'/%3E%3Cpath fill='%231c2a14' d='M6 2h4v1h-4zM5 3h1v1h-1zM10 3h1v1h-1zM4 4h1v1h-1zM6 4h1v1h-1zM11 4h1v1h-1zM4 5h2v1h-2zM11 5h1v1h-1zM3 6h1v1h-1zM5 6h1v1h-1zM12 6h1v1h-1zM3 7h1v1h-1zM12 7h1v1h-1zM3 8h1v1h-1zM12 8h1v1h-1zM2 9h12v1h-12zM2 10h1v1h-1zM4 10h1v1h-1zM6 10h1v1h-1zM9 10h1v1h-1zM11 10h1v1h-1zM13 10h1v1h-1zM3 11h1v1h-1zM5 11h1v1h-1zM7 11h2v1h-2zM10 11h1v1h-1zM12 11h1v1h-1zM4 12h8v1h-8z'/%3E%3C/svg%3E\"><style>"
-    "@font-face{font-family:P2;src:url(/p2.woff2) format('woff2')}"
     "body{margin:0;background:#a8d47c;color:#1c2a14;font:17px/1.5 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;padding:20px 16px}"
     "main{max-width:440px;margin:0 auto}"
-    "h1{font:1.6rem/1.3 P2,ui-monospace,monospace;margin:4px 0 8px}"
-    ".band{background:#80a862;border-bottom:3px solid #1c2a14;padding:10px 12px 8px;font:.7rem/1.6 P2,ui-monospace,monospace;margin-top:18px}"
+    "h1{font:1.6rem/1.3 system-ui,sans-serif;margin:4px 0 8px}"
+    ".band{background:#80a862;border-bottom:3px solid #1c2a14;padding:10px 12px 8px;font:.7rem/1.6 system-ui,sans-serif;margin-top:18px}"
     ".box{background:#c4e4a0;border:2px solid #1c2a14;border-top:0;padding:4px 14px 16px}"
     "label{display:block;margin:12px 0 4px;font-weight:700}"
     "select,input[type=text],input[type=password]{width:100%;box-sizing:border-box;font:inherit;padding:10px;border:2px solid #1c2a14;background:#eef7e2;color:#1c2a14;border-radius:0}"
     ".row{display:flex;align-items:center;gap:10px;margin-top:12px}.row input{width:22px;height:22px;margin:0}.row label{margin:0;font-weight:400}"
-    "button{margin-top:18px;width:100%;padding:16px 14px 14px;font:.8rem/1.4 P2,ui-monospace,monospace;background:#1c2a14;color:#a8d47c;border:0;cursor:pointer}"
+    "button{margin-top:18px;width:100%;padding:16px 14px 14px;font:.8rem/1.4 system-ui,sans-serif;background:#1c2a14;color:#a8d47c;border:0;cursor:pointer}"
     "p{margin:10px 0}.note{font-size:.9rem;color:#34482a}"
-    "</style></head><body><main><h1>TAMANEST</h1><p style=margin-top:0>Wi-Fi setup</p>";
+    "</style></head><body><main><h1>ZENEST</h1><p style=margin-top:0>Wi-Fi setup</p>";
 static const char PAGE_END[] = "</main></body></html>";
 
 static esp_err_t page_form(httpd_req_t *r)
@@ -473,7 +490,7 @@ static esp_err_t page_form(httpd_req_t *r)
         "<div class=row><input type=checkbox id=s onchange=\"document.getElementById('p').type=this.checked?'text':'password'\">"
         "<label for=s>Show password</label></div>"
         "<button type=submit>CONNECT</button></div></form>"
-        "<p class=note>TamaNest keeps your network name and password only on the device. It uses Wi-Fi to check for "
+        "<p class=note>Zenest keeps your network name and password only on the device. It uses Wi-Fi to check for "
         "updates and to set the time, and switches it off the rest of the time.</p>");
     httpd_resp_sendstr_chunk(r, PAGE_END);
     return httpd_resp_send_chunk(r, NULL, 0);
@@ -535,24 +552,17 @@ static esp_err_t page_save(httpd_req_t *r)
         __sync_synchronize();
         s_got = true;
         ESP_LOGI(TAG, "Phone setup: network details received");
-        httpd_resp_sendstr_chunk(r, "<div class=band>THANK YOU</div><div class=box><p>TamaNest is now connecting to <b>");
+        httpd_resp_sendstr_chunk(r, "<div class=band>THANK YOU</div><div class=box><p>Zenest is now connecting to <b>");
         send_esc(r, ssid);
-        httpd_resp_sendstr_chunk(r, "</b>.</p><p>Your phone will leave the TamaNest network in a moment. "
-                                    "Look at TamaNest's screen to see if it worked.</p></div>");
+        httpd_resp_sendstr_chunk(r, "</b>.</p><p>Your phone will leave the Zenest network in a moment. "
+                                    "Look at Zenest's screen to see if it worked.</p></div>");
     } else {
-        httpd_resp_sendstr_chunk(r, "<div class=band>ALREADY SENT</div><div class=box><p>TamaNest is already connecting. "
+        httpd_resp_sendstr_chunk(r, "<div class=band>ALREADY SENT</div><div class=box><p>Zenest is already connecting. "
                                     "Look at its screen.</p></div>");
     }
     memset(pass, 0, sizeof pass);
     httpd_resp_sendstr_chunk(r, PAGE_END);
     return httpd_resp_send_chunk(r, NULL, 0);
-}
-
-static esp_err_t page_font(httpd_req_t *r)          /* the pixel font for the headings (font_p2_woff2.h) */
-{
-    httpd_resp_set_type(r, "font/woff2");
-    httpd_resp_set_hdr(r, "Cache-Control", "max-age=86400");
-    return httpd_resp_send(r, (const char *)FONT_P2_WOFF2, sizeof FONT_P2_WOFF2);
 }
 
 /* Anything else (the phone's "am I online?" checks, other sites) is sent to the setup page. iOS needs some
@@ -562,7 +572,7 @@ static esp_err_t page_redirect(httpd_req_t *r, httpd_err_code_t err)
     httpd_resp_set_status(r, "302 Found");
     httpd_resp_set_hdr(r, "Location", "http://192.168.4.1/");
     httpd_resp_set_hdr(r, "Cache-Control", "no-store");
-    httpd_resp_send(r, "TamaNest Wi-Fi setup", HTTPD_RESP_USE_STRLEN);
+    httpd_resp_send(r, "Zenest Wi-Fi setup", HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
 }
 
@@ -596,6 +606,50 @@ void portal_prepare(void)
             psa_destroy_key(k);
         }
     }
+    {   /* (2026-12-29, watchpoint) hashing more than a few hundred bytes (TLS handshake) runs the SHA engine by DMA,
+         * whose DMA channel (three small pieces) is made on first use and kept: one 1 KB hash makes it now */
+        uint8_t *big = heap_caps_calloc(1, 1024, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        if (big) {
+            uint8_t h[32]; size_t hl;
+            psa_hash_compute(PSA_ALG_SHA_256, big, 1024, h, sizeof h, &hl);
+            heap_caps_free(big);
+        }
+    }
+    {   /* (2026-12-29, heap trace) the website's certificate check uses the chip's big-number engine, whose lock and
+         * interrupt are made on its first use and kept: one small sum through it makes them now */
+        mbedtls_mpi x, a, ex, n;
+        mbedtls_mpi_init(&x); mbedtls_mpi_init(&a); mbedtls_mpi_init(&ex); mbedtls_mpi_init(&n);
+        if (!mbedtls_mpi_lset(&a, 3) && !mbedtls_mpi_lset(&ex, 65537) && !mbedtls_mpi_lset(&n, 1) &&
+            !mbedtls_mpi_shift_l(&n, 511) && !mbedtls_mpi_add_int(&n, &n, 0x3d))   /* an odd 512-bit number */
+            mbedtls_mpi_exp_mod(&x, &a, &ex, &n, NULL);
+        mbedtls_mpi_free(&x); mbedtls_mpi_free(&a); mbedtls_mpi_free(&ex); mbedtls_mpi_free(&n);
+    }
+}
+
+/* (2026-12-29) One Wi-Fi start + stop at power-on. The first Wi-Fi start of a run makes some small things the system
+ * keeps for good (driver locks, the network stack's task, PSA crypto locks, this task's lwIP semaphore). Made after a
+ * Meets/On game, when internal RAM is short, Wi-Fi borrowed the emulator's memory to start and those pieces landed in
+ * it -> the memory did not come back in one piece -> CHECK ONLINE ended in a restart (memory tour 2026-12-28).
+ * Made at power-on, before the big blocks (emulator, screen buffers) are taken, they sit low and later starts leave
+ * nothing behind. (A first try ran it in the ui task, after those blocks: the pieces split the largest free block
+ * 23 -> 13 KB and the menus could no longer get their 15 KB send buffer.) Call from app_main. */
+void wifi_warmup(void)
+{
+    const unsigned f0 = heap_caps_get_free_size(MALLOC_CAP_INTERNAL), b0 = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    const int64_t t0 = esp_timer_get_time();
+    portal_prepare();
+    esp_err_t e = wifi_on();
+    if (e == ESP_OK) wifi_off();
+    ESP_LOGI(TAG, "Wi-Fi warm-up at power-on: %s (%u ms) | internal free %u -> %u, largest %u -> %u", e == ESP_OK ? "done" : esp_err_to_name(e),
+             (unsigned)((esp_timer_get_time() - t0) / 1000), f0, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             b0, (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+}
+
+void wifi_task_prepare(void)                    /* lwIP keeps a semaphore per task from its first socket call */
+{
+    if (!s_base) return;
+    int sk = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sk >= 0) close(sk);
 }
 
 esp_err_t portal_start(const char *ap_ssid, const char *ap_pass, const wifi_ap_t *nets, int n)
@@ -610,8 +664,10 @@ esp_err_t portal_start(const char *ap_ssid, const char *ap_pass, const wifi_ap_t
     s_phones = 0; s_got = false;
     ESP_LOGI(TAG, "Phone setup: internal RAM free %u before Wi-Fi", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     s_ap_netif = esp_netif_create_default_wifi_ap();
+    if (!s_ap_netif) return ESP_ERR_NO_MEM;
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     cfg.nvs_enable = false;
+    wifi_buffer_budget(&cfg, false);
     e = esp_wifi_init(&cfg);
     if (e != ESP_OK) { esp_netif_destroy_default_wifi(s_ap_netif); s_ap_netif = NULL; return e; }
     s_portal = true;                                  /* from here on portal_stop() cleans up */
@@ -644,8 +700,6 @@ esp_err_t portal_start(const char *ap_ssid, const char *ap_pass, const wifi_ap_t
     static const httpd_uri_t u_save = { .uri = "/save", .method = HTTP_POST, .handler = page_save };
     httpd_register_uri_handler(s_httpd, &u_root);
     httpd_register_uri_handler(s_httpd, &u_save);
-    static const httpd_uri_t u_font = { .uri = "/p2.woff2", .method = HTTP_GET, .handler = page_font };
-    httpd_register_uri_handler(s_httpd, &u_font);
     httpd_register_err_handler(s_httpd, HTTPD_404_NOT_FOUND, page_redirect);
     httpd_register_err_handler(s_httpd, HTTPD_405_METHOD_NOT_ALLOWED, page_redirect);
     dns_server_config_t dc = DNS_SERVER_CONFIG_SINGLE("*", "WIFI_AP_DEF");

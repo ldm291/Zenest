@@ -279,6 +279,7 @@ static void wg_reset_gate(void)
     wg_gate=(r02_colour_gate_t){0};
     wg_area=0; wg_scan=0; wg_key.deadline=0;
 }
+#define T18G_STILL_MAX_MS 40u   /* longest wait for a still picture (frame_probe) */
 static void frame_probe_reset(void) { s_probe_valid = false; s_probe_due = 0; }
 void t18g_set_native_rate(unsigned hz)
 {
@@ -359,6 +360,12 @@ static void frame_probe(void)
         frame_probe_reset(); return;
     }
     const uint8_t *g = t18_sram + off;
+    /* (2026-12-28) a scene that never holds still for the settle time (the On's room change: small direct writes every
+     * 2-6 ms for 2-3 s) showed no picture at all until it ended - the screen froze ~1 s after each press. Show the
+     * latest picture once T18G_STILL_MAX_MS has passed without one, as before the stable-frame probe (1.6.x). */
+    if (age >= (uint64_t)T18G_HZ * T18G_STILL_MAX_MS / 1000u && memcmp(s_pic, g, len) != 0) {
+        capture(s_lcd_src, s_lcd_len); frame_probe_reset(); return;
+    }
     if (!s_probe_valid && !t18_raw_n && len == max && memcmp(s_pic, g, len) == 0) {
         const uint64_t heartbeat = period ? period : (uint64_t)T18G_HZ / 60u;
         if (age < heartbeat) {
@@ -796,10 +803,10 @@ static void natives_log(void)
     find_home_tick();
     if (s_tick_timer) ESP_LOGI(TAG, "T18: home tick timer at %08lx, flag at %08lx (FAST MENUS shortcut)", (unsigned long)s_tick_timer, (unsigned long)s_tick_flag);
     else ESP_LOGW(TAG, "T18: home tick timer not found (FAST MENUS: no shortcut back to the home screen)");
-    extern uint32_t t18_hle_pc, t18_memo_pc, t18_fp_pc, t18_lf_gb, t18_lf_c4, t18_spi_pc, t18_sx_pc, t18_mc_pc;   /* (t18_core: T18_XJIT, T18_LEAF) */
-    ESP_LOGI(TAG, "T18 natives: fill %s | polling memo %s | flash program %s, byte loop %s, send/receive %s, copy %s | leaves %s %s",
+    extern uint32_t t18_hle_pc, t18_memo_pc, t18_fp_pc, t18_lf_gb, t18_lf_c4, t18_spi_pc, t18_sx_pc, t18_mc_pc, t18_tw_pc;   /* (t18_core: T18_XJIT, T18_LEAF) */
+    ESP_LOGI(TAG, "T18 natives: fill %s | polling memo %s | flash program %s, byte loop %s, send/receive %s, copy %s | leaves %s %s | timed wait %s",
              t18_hle_pc != 1u ? "yes" : "NO", t18_memo_pc ? "yes" : "no", t18_fp_pc ? "yes" : "NO", t18_spi_pc ? "yes" : "no",
-             t18_sx_pc ? "yes" : "no", t18_mc_pc ? "yes" : "no", t18_lf_gb ? "yes" : "-", t18_lf_c4 ? "yes" : "-");
+             t18_sx_pc ? "yes" : "no", t18_mc_pc ? "yes" : "no", t18_lf_gb ? "yes" : "-", t18_lf_c4 ? "yes" : "-", t18_tw_pc ? "yes" : "no");
 }
 
 void t18g_run_us(uint32_t us, int mask)

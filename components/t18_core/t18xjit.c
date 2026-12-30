@@ -735,6 +735,7 @@ static void xj_tclass(uint32_t op, uint8_t *w, uint8_t *r)
     case 8:
         if (!(op & (1u << 10))) {
             uint32_t sub = (op >> 6) & 15;
+            if (sub == 5 || sub == 6) { *w = 7; *r = 2; return; }   /* adc / sbc (2026-12-27) */
             if (sub >= 2 && sub <= 7) return;
             *w = (sub >= 9 && sub <= 11) ? 7 : 1; *r = 0; return;
         }
@@ -891,7 +892,21 @@ static int xj_translate1(uint32_t pc, xj_ent *ent)
         case 8:
             if (!(op & (1u << 10))) {
                 uint32_t rd = op & 7, rs = (op >> 3) & 7, sub = (op >> 6) & 15;
-                if (sub >= 2 && sub <= 7) { end = 2; break; }   /* shifts by register, adc, sbc: thumb_run */
+                if (sub == 5 || sub == 6) {
+                    /* (2026-12-27) adc / sbc: rd + rs + C (sbc: rd + ~rs + C = rd - rs - !C), carry = the 33rd bit of the
+                     * sum as two halves; V as for an addition with ~rs for sbc. GCC's "subs r3,r0,#1; sbcs r0,r3" (r0 != 0)
+                     * is everywhere in the On's code: these blocks used to end here. */
+                    xe_l32i(e, T0, 2, RO(rd)); xe_l32i(e, T1, 2, RO(rs));
+                    if (sub == 6) { xe_movi(e, T3, -1); xe_xor(e, T1, T1, T3); }
+                    xe_add(e, T2, T0, T1);
+                    if (xj_fl & 2u) xe_saltu(e, T4, T2, T0);
+                    xe_add(e, T5, T2, 5);
+                    if (xj_fl & 2u) { xe_saltu(e, T3, T5, T2); xe_or(e, 5, T4, T3); }
+                    if (xj_fl & 4u) { xe_xor(e, T3, T0, T5); xe_xor(e, T4, T1, T5); xe_and(e, T3, T3, T4); xe_extui(e, 6, T3, 31, 1); }
+                    xe_s32i(e, T5, 2, RO(rd)); XNZ(T5);
+                    n = 1; break;
+                }
+                if (sub >= 2 && sub <= 7) { end = 2; break; }   /* shifts by register: thumb_run */
                 xe_l32i(e, T0, 2, RO(rd)); xe_l32i(e, T1, 2, RO(rs));
                 n = 1;
                 switch (sub) {
@@ -1176,6 +1191,18 @@ static int xj_arm_kind(uint32_t op)
     switch ((op >> 25) & 7) {
     case 0: case 1: {
         if ((op & 0x0FFFFFF0u) == 0x012FFF10u) return (op & 15u) == 15u ? 0 : 5;
+        /* (2026-12-27) MUL / MLA (8) and UMULL / UMLAL / SMULL / SMLAL without S (9), no r15 anywhere: the On's random
+         * number routine (201a0690, ~1000 calls a second in busy scenes) used to run in the interpreter */
+        if ((op & 0x0FC000F0u) == 0x00000090u) {
+            uint32_t rd = (op >> 16) & 15, rn = (op >> 12) & 15, rs = (op >> 8) & 15, rm = op & 15;
+            if (rd == 15u || rs == 15u || rm == 15u || ((op & (1u << 21)) && rn == 15u)) return 0;
+            return 8;
+        }
+        if ((op & 0x0F9000F0u) == 0x00800090u) {
+            uint32_t hi = (op >> 16) & 15, lo = (op >> 12) & 15, rs = (op >> 8) & 15, rm = op & 15;
+            if (hi == 15u || lo == 15u || rs == 15u || rm == 15u) return 0;
+            return 9;
+        }
         if (!(op & (1u << 25)) && ((op & 0x90u) == 0x90u || (op & 0x10u))) return 0;
         uint32_t opc = (op >> 21) & 15, s = (op >> 20) & 1, rd = (op >> 12) & 15;
         if (rd == 15u || (opc >= 8u && opc <= 11u && !s)) return 0;
@@ -1203,6 +1230,7 @@ static void xj_aclass(uint32_t op, uint8_t *w, uint8_t *r, uint8_t *k)
     int kind = xj_arm_kind(op);
     uint32_t cond = op >> 28;
     *w = 0; *r = 7; *k = 0;
+    if (kind == 8 || kind == 9) { *r = 0; *w = (kind == 8 && (op & (1u << 20))) ? 1 : 0; }
     if (kind == 1) {
         uint32_t opc = (op >> 21) & 15, s = (op >> 20) & 1;
         int logic = opc <= 1u || opc == 8u || opc == 9u || opc >= 12u;
@@ -1426,8 +1454,33 @@ static int xj_translate_arm1(uint32_t pc, xj_ent *ent)
             if (sx) { atstop = 1; break; } }
         uint32_t op = ld32(k + (a & 0xFFFFu)), p4 = a + 4, cond = op >> 28;
         int kind = xj_arm_kind(op);
-        if (!kind) break;
         if (ni && xj_isio(a | 1u)) break;
+        if (!kind && cond == 14u && (op & 0x0F7FF000u) == 0x051FF000u) {
+            /* (2026-12-28) LDR pc, [pc, #imm] with the word in the ROM (the On's interrupt vector at 20000024, ~1150 a
+             * second): a constant jump, as exec_arm (5 cycles, bit 0 and 1 cleared, stays ARM). Flash writes to that
+             * block empty the cache (xj_codemark). */
+            uint32_t la = (op & (1u << 23)) ? p4 + 4 + (op & 0xFFF) : p4 + 4 - (op & 0xFFF);
+            const uint8_t *m = (la & 3u) ? 0 : tf_rd(la, 4);
+            if (m && la - 0x20000000u < 0x800000u) {
+                xj_codemark(la);
+                xj_exit_const(&t, ld32(m) & ~3u, cyc + 5);
+                maxc += 5; ni++; a = p4; end = 1; break;
+            }
+        }
+        if (!kind) {
+            /* (2026-12-28) an instruction the translator cannot do, but conditional: leave before it only when its
+             * condition holds (the interpreter then runs it); otherwise it is a 1-cycle no-op and the block goes on. The
+             * On's timer interrupt (~1150 a second) has two such early returns (ldmne / ldmeq ... pc}^) that are almost
+             * never taken; each used to end the block. A const exit (not "one"), so the pc is not marked for the
+             * interpreter. */
+            if (!ni || cond >= 14u) break;
+            xj_cond(&t, cond);
+            uint8_t *sk = e->p; xe_beqz(e, T2, 0);
+            xj_exit_const(&t, a, cyc);
+            xj_patch_bz(sk, e->p, e);
+            cyc += 1; maxc += 1; ni++; a = p4;
+            continue;
+        }
         { uint8_t W, R, K; xj_aclass(op, &W, &R, &K); xj_fl = W ? xj_need_a(k, a, pc, ni, W) : 0; }
         uint8_t *skip = 0;
         if (cond != 14u) { xj_cond(&t, cond); skip = e->p; xe_beqz(e, T2, 0); }
@@ -1435,6 +1488,24 @@ static int xj_translate_arm1(uint32_t pc, xj_ent *ent)
         int term = 0;
         switch (kind) {
         case 1: xj_arm_dp(&t, op, a); n = 1; break;
+        case 8: {    /* MUL / MLA (as exec_arm: 3 cycles; S: N and Z, C and V kept) */
+            xe_l32i(e, T0, 2, RO(op & 15)); xe_l32i(e, T1, 2, RO((op >> 8) & 15)); xe_mull(e, T2, T0, T1);
+            if (op & (1u << 21)) { xe_l32i(e, T3, 2, RO((op >> 12) & 15)); xe_add(e, T2, T2, T3); }
+            xe_s32i(e, T2, 2, RO((op >> 16) & 15));
+            if (op & (1u << 20)) XNZ(T2);
+            n = 3; break;
+        }
+        case 9: {    /* UMULL / UMLAL / SMULL / SMLAL (4 cycles): low word stored first, then the high one (as exec_arm) */
+            xe_l32i(e, T0, 2, RO(op & 15)); xe_l32i(e, T1, 2, RO((op >> 8) & 15));
+            xe_mull(e, T2, T0, T1);
+            if (op & (1u << 22)) xe_mulsh(e, T3, T0, T1); else xe_muluh(e, T3, T0, T1);
+            if (op & (1u << 21)) {
+                xe_l32i(e, T4, 2, RO((op >> 12) & 15)); xe_l32i(e, T5, 2, RO((op >> 16) & 15));
+                xe_add(e, T2, T2, T4); xe_saltu(e, T4, T2, T4); xe_add(e, T3, T3, T5); xe_add(e, T3, T3, T4);
+            }
+            xe_s32i(e, T2, 2, RO((op >> 12) & 15)); xe_s32i(e, T3, 2, RO((op >> 16) & 15));
+            n = 4; break;
+        }
         case 2: n = xj_arm_ls(&t, op, a, cyc); break;
         case 3: {
             int pcl = 0;
@@ -1611,13 +1682,24 @@ static inline xj_ent *xj_find(uint32_t key)
     if (e[1].pc == key && e[1].gen == xj_tgen) return e + 1;
     return 0;
 }
+#define XJ_WARM_MAX 200u
+uint32_t t18_xj_warm;                                /* (diagnostics) entries re-translated early after a reset */
 static inline xj_ent *xj_claim(uint32_t key)          /* a new entry for key: an untranslated one is given up first */
 {
     xj_ent *e = &xj_tab[((key * 2654435761u) >> 19) & (XJ_HASH - 2)];
     int f0 = e[0].gen == xj_tgen && e[0].fn, f1 = e[1].gen == xj_tgen && e[1].fn;
     int h0 = e[0].gen == xj_tgen ? e[0].hits : 0, h1 = e[1].gen == xj_tgen ? e[1].hits : 0;
+    /* (2026-12-28) translated in the round before the last cache reset: proven hot, translate again on its 2nd visit
+     * instead of the xj_hot-th (a room switch on the On emptied the cache and ran all its code slowly again: warm-up) */
+    int warm = 0;
+    static uint16_t wgen; static uint32_t wn;                 /* at most XJ_WARM_MAX per round (more made the cache refill and reset sooner) */
+    if (wgen != xj_tgen) { wgen = xj_tgen; wn = 0; }
+    for (int k = 0; k < 2; k++)
+        if (wn < XJ_WARM_MAX && e[k].pc == key && e[k].fn && !e[k].none && (uint16_t)(xj_tgen - e[k].gen) == 1u) warm = 1;
+    if (warm) wn++;
     xj_ent *v = !f0 ? (!f1 && h1 < h0 ? e + 1 : e) : e + 1;
-    v->pc = key; v->fn = 0; v->none = 0; v->hits = 0; v->gen = xj_tgen;
+    v->pc = key; v->fn = 0; v->none = 0; v->hits = warm && xj_hot > 2u ? (uint16_t)(xj_hot - 2u) : 0; v->gen = xj_tgen;
+    if (warm) t18_xj_warm++;
     return v;
 }
 /* a RAM block found its code changed: translate again later; links to it go (they would keep landing in the old one) */
@@ -1704,7 +1786,7 @@ static uint32_t xj_rop(uint32_t *n2, uint32_t *op2)
         case 0: op = ((r >> 4) % 3) << 11 | (xj_rand() & 0x7FF); break;                      /* shifts */
         case 1: op = 0x1800 | (xj_rand() & 0x7FF); break;                                     /* add/sub */
         case 2: op = (0x2000 + 0x800 * ((r >> 4) & 3)) | (xj_rand() & 0x7FF); break;          /* mov/cmp/add/sub imm8 */
-        case 3: { static const uint8_t ok[] = { 0, 1, 8, 9, 10, 11, 12, 13, 14, 15 }; op = 0x4000 | ok[(r >> 4) % 10] << 6 | (xj_rand() & 0x3F); break; }
+        case 3: { static const uint8_t ok[] = { 0, 1, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 5, 6 }; op = 0x4000 | ok[(r >> 4) % 14] << 6 | (xj_rand() & 0x3F); break; }
         case 4: { uint32_t sub = (r >> 4) % 4, rd = xj_rand() & 15, rs = xj_rand() & 15; if (rs == 15 || (rd == 15 && (sub & 1))) continue;
                   op = 0x4400 | sub << 8 | (rd & 8) << 4 | rs << 3 | (rd & 7); break; }
         case 5: op = 0x5000 | (xj_rand() & 0xFFF); break;                                     /* reg offset ld/st */
@@ -1807,11 +1889,16 @@ int t18_xjit_selftest(int count, int multi)
 }
 
 /* ---- ARM self-test: random ARM instructions of the kinds the translator does, against exec_arm ---- */
-static uint32_t xj_arop(void)
+static uint32_t xj_arop(int first)
 {
     for (;;) {
         uint32_t r = xj_rand(), cond = (r & 1) ? 14u : xj_rand() % 15u, op;
-        switch ((r >> 1) % 10) {
+        switch ((r >> 1) % 14) {
+        case 11: if (first) continue;   /* (2026-12-28) a conditional instruction the translator cannot do (swi): leave only if it holds */
+            return 0x0F000000u | (xj_rand() & 0x00FFFFFFu) | ((xj_rand() % 14u) << 28);
+        case 12: return 0xE59FF000u | (xj_rand() & 0xFFCu);   /* (up: the word stays in the test page) */   /* (2026-12-28) ldr pc, [pc, #x]: a constant jump */
+        case 9: op = 0x00000090u | (xj_rand() & 0x003FFF0Fu) | (cond << 28); break;              /* mul / mla (2026-12-27) */
+        case 10: op = 0x00800090u | (xj_rand() & 0x006FFF0Fu) | (cond << 28); break;             /* long multiplies, no S */
         case 0: case 1: op = (xj_rand() & 0x03FFFF6Fu) | (cond << 28); op &= ~(1u << 4); break;     /* dp, reg imm-shift or imm */
         case 2: op = 0x02000000u | (xj_rand() & 0x01FFFFFFu) | (cond << 28); break;               /* dp imm */
         case 3: op = 0x04000000u | (xj_rand() & 0x01FFFFFFu) | (cond << 28); break;               /* ldr/str imm */
@@ -1840,7 +1927,7 @@ int t18_xjit_selftest_arm(int count, int multi)
         uint32_t pc = 0x20100000u + ((xj_rand() & 0x3FF) << 2), o = pc & 0xFFFFu;
         int len = multi ? 1 + (int)(xj_rand() % 12) : 1, w = 0;
         uint32_t op0 = 0;
-        for (int q = 0; q < len; q++) { uint32_t m = xj_arop(); if (!q) op0 = m; st32(page + o + w, m); w += 4; }
+        for (int q = 0; q < len; q++) { uint32_t m = xj_arop(!q); if (!q) op0 = m; st32(page + o + w, m); w += 4; }
         for (int q = 0; q < 4; q++) { st32(page + o + w, 0xEF000000u); w += 4; }          /* swi: not translated */
         memset(&A, 0, sizeof A); arm7_init(&A); A.cyc_mult = 1; A.rd = xj_trd; A.wr = xj_twr;
         for (int r = 0; r < 15; r++) A.r[r] = xj_rval();

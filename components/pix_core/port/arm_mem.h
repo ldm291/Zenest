@@ -3,6 +3,9 @@
 #define ARM_MEM_H
 #include <stdint.h>
 
+// Immutable, shared between ARM reads and the PPU. Writes use armmem_lookup.
+extern const uint8_t pix_zero_page[4096];
+
 enum {
     ARMMEM_NONE = 0,    // not memory: hardware registers, or nothing
     ARMMEM_RO,          // read only (the mask ROM)

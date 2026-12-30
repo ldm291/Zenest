@@ -4,6 +4,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+enum {
+    H717_PRAM_WINDOW_SIZE = 2048,
+    H717_PRAM_WINDOW_FIRST = 0x3800,
+    H717_PRAM_WINDOW_SECOND = 0x5000
+};
+
 typedef struct {
     uint32_t *r;
     uint32_t pc, xpsr, steps, cycles, last_pc, sp, lr;
@@ -15,6 +21,8 @@ void h717_c_run(h717_c_state *state, const uint8_t *code, size_t code_size,
                 uint8_t *ram, size_t ram_size, uint32_t steps, uint32_t cycles);
 void h717_c_run_register_window(h717_c_state *state, const uint8_t *code, size_t size,
                                uint32_t steps, uint32_t cycles);
+void h717_c_run_pram_window(h717_c_state *state, const uint8_t *pram, const uint8_t *window,
+                           uint8_t *ram, size_t ram_size, uint32_t steps, uint32_t cycles, bool allow_chain);
 void h717_c_run_window(h717_c_state *state, const uint8_t *code, size_t size, uint32_t base,
                     uint8_t *ram, size_t ram_size, uint32_t steps, uint32_t cycles);
 uint32_t h717_c_systick(uint32_t *csr, uint32_t *cvr, uint32_t rvr, uint32_t cycles);
@@ -278,6 +286,11 @@ bool h717_c_xip_offset(uint32_t pc, uint32_t base, size_t flash_size, size_t *of
 bool h717_c_rom_cached_fetch(size_t offset, const uint8_t *bytes, const size_t tags[256],
                              bool recent[128], bool two_way, uint32_t *word);
 /* Run within one already-resolved flash page. Stops before the next page. */
+#if H717_V3
+void h717_c_run_xip_chain(h717_c_state *s, const uint8_t page[4096],
+                        size_t flash_offset, uint8_t *ram, size_t ram_size,
+                        uint32_t max_steps, uint32_t max_cycles);
+#endif
 void h717_c_run_xip_page(h717_c_state *s, const uint8_t page[4096],
                         size_t flash_offset, uint8_t *ram, size_t ram_size,
                         uint32_t max_steps, uint32_t max_cycles);

@@ -1383,11 +1383,31 @@ static int pet_px(Emu *e, int kind, const HleV2 *v, const PetLy *l, uint32_t dx,
  * and P's (kind 3), the owner's snapshots; 112.. 4U / 4U+ */
 static int pet_slot(int kind, uint32_t pal) { return (kind == 4 || kind == 7) ? (pal >= 112 && pal <= 127) : (kind == 2 || kind == 3) ? pal == 96 : pal == 80; }
 
+/* Alternate P's renderer seen in the English save. Accept it only for the
+ * read-only sprite extractor. The native CPU paths still require the original code. */
+static bool pet_ps_alt(Emu *e)
+{
+    if (e->dev.a0ram_base != 0 ||
+        mem_read32(e, e->dev.ttbr_reset) != 0x024fe1feu) return false;
+    static const uint16_t offsets[] = {0x5e0, 0x5f6, 0x694, 0x6aa, 0x70e, 0x710};
+    static const uint16_t words[] = {0x6f44, 0x6f45, 0x6f44, 0x6f45, 0xc05a, 0x6c05};
+    unsigned patch = 0;
+    for (unsigned i = 0; i < sizeof hle_sig_ps / sizeof hle_sig_ps[0]; ++i) {
+        const unsigned at = 0x52c + 2 * i;
+        uint16_t expected = hle_sig_ps[i];
+        if (patch < sizeof words / sizeof words[0] && at == offsets[patch])
+            expected = words[patch++];
+        if ((uint16_t)(e->a0ram[at] | (e->a0ram[at + 1] << 8)) != expected) return false;
+    }
+    return true;
+}
+
 int tc_hle_pet(Emu *e, uint8_t *mask, int *box, int *total)
 {
     static PetLy ly[64];
     int kind = hle_sig_ok(e);
     *total = 0;
+    if (!kind && pet_ps_alt(e)) kind = 3;
     if (!kind) return -1;
     const HleV1 *v1 = (kind == 1 || kind == 5) ? HV1(kind) : NULL;
     const HleV2 *v = v1 ? NULL : HV2(kind);

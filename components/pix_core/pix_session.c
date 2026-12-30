@@ -24,6 +24,66 @@ void pix_session_perf(uint64_t out[5]){memcpy(out,session_perf,sizeof session_pe
 
 static FILE *rom;
 static EXT_RAM_BSS_ATTR uint8_t *flash[PIX_FLASH_PAGES];
+/* Speculative pages must stay outside flash[]: it is also the save page list.
+ * A program/erase always wins over a prefetched copy via flash_page(). */
+enum { PIX_READ_AHEAD = 4 };
+#if PIX_STREAM
+/* Sequential boot copies are much longer than random gameplay reads.
+ * Keep short runs small. If allocation fails retain the original policy. */
+static unsigned stream_capacity, stream_run;
+#ifdef PIX_STREAM_AB
+static bool stream_enabled;
+void pix_stream_select(bool on) { stream_enabled=on; }
+#else
+#define stream_enabled true
+#endif
+#endif
+static uint8_t *read_ahead;
+static uint32_t first_page, page_count, last_page;
+static uint32_t rom_reads, rom_hits, rom_bytes;
+
+void pix_session_io(uint32_t *reads, uint32_t *hits, uint32_t *bytes)
+{
+    *reads = rom_reads;
+    *hits = rom_hits;
+    *bytes = rom_bytes;
+}
+
+static bool read_page_data(uint32_t page, uint8_t *data)
+{
+#if PIX_STREAM
+    if (last_page < PIX_FLASH_PAGES && page == last_page+1) ++stream_run;
+    else stream_run=1;
+#endif
+    bool hit = page - first_page < page_count;
+    if (hit) {
+        ++rom_hits;
+    } else {
+        /* Only extend a sequential run. Keep random misses at one sector group. */
+        bool sequential = page == last_page + 1 && last_page < PIX_FLASH_PAGES;
+        uint32_t count = sequential && read_ahead ? PIX_READ_AHEAD : 1;
+#if PIX_STREAM
+        if (read_ahead && stream_run>=6) count=stream_capacity;
+#endif
+        if (count > PIX_FLASH_PAGES - page) count = PIX_FLASH_PAGES - page;
+        while (count > 1 && flash[page + count - 1]) --count;
+        uint8_t *target = count > 1 ? read_ahead : data;
+        ++rom_reads;
+        if (fseek(rom, (long)page * 4096, SEEK_SET)) return false;
+        size_t got = fread(target, 1, count * 4096, rom);
+        rom_bytes += got;
+        if (got < 4096) return false;
+        if (target == read_ahead) {
+            first_page = page;
+            page_count = got / 4096;
+        }
+    }
+    if (page - first_page < page_count)
+        memcpy(data, read_ahead + (page - first_page) * 4096, 4096);
+    last_page = page;
+    return true;
+}
+
 static bool io_failed;
 static uint8_t *boot;
 static uint8_t *camera;
@@ -38,7 +98,7 @@ static uint8_t *flash_page(void *ctx, uint32_t page)
         uint64_t start=session_now();
         ++session_perf[4];
         uint8_t *data = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!data || fseek(rom, (long)page * 4096, SEEK_SET) || fread(data, 1, 4096, rom) != 4096) {
+        if (!data || !read_page_data(page, data)) {
             free(data);
             io_failed = true;
             return NULL;
@@ -52,7 +112,18 @@ static uint8_t *flash_page(void *ctx, uint32_t page)
 static uint8_t *ram_page(void *ctx, uint32_t address)
 {
     (void)ctx;
+#if defined(ESP_PLATFORM) && defined(TAMANEST_PIX_HOT)
+    /* Party and V3 use these pages for the main and process stacks.
+     * Leave room for the panel and audio DMA. Ordinary PSRAM is the fallback. */
+    if ((address == 0x18014000 || address == 0x30010000) &&
+        heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= 32768 &&
+        heap_caps_get_largest_free_block(MALLOC_CAP_DMA) >= 12288) {
+        uint8_t *page = heap_caps_calloc(1, 4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (page) return page;
+    }
+#else
     (void)address;
+#endif
     return heap_caps_calloc(1, 4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
 
@@ -74,6 +145,9 @@ void pix_session_close(void)
         free(flash[i]);
         flash[i] = NULL;
     }
+    free(read_ahead);
+    read_ahead = NULL;
+    page_count = 0;
     if (rom) fclose(rom);
     rom = NULL;
     boot = NULL;
@@ -86,6 +160,20 @@ bool pix_session_open(const char *path, int64_t seconds)
     memset(session_perf,0,sizeof session_perf);
     rom = fopen(path, "rb");
     if (!rom) return false;
+    rom_reads = rom_hits = rom_bytes = 0;
+    last_page = UINT32_MAX;
+    /* FatFs can read aligned sectors directly without stdio read-ahead. */
+    setvbuf(rom, NULL, _IONBF, 0);
+#if PIX_STREAM
+    stream_capacity=stream_enabled ? 16 : PIX_READ_AHEAD;
+    read_ahead=heap_caps_malloc(stream_capacity*4096, MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if (!read_ahead && stream_capacity>PIX_READ_AHEAD) {
+        stream_capacity=PIX_READ_AHEAD;
+        read_ahead=heap_caps_malloc(stream_capacity*4096, MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    }
+#else
+    read_ahead = heap_caps_malloc(PIX_READ_AHEAD * 4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
     boot = heap_caps_malloc(PIX_BOOT_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     camera = heap_caps_malloc(PIX_CAM_W * PIX_CAM_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     bool ok = boot && camera && fseek(rom, 0, SEEK_END) == 0 && ftell(rom) == PIX_FLASH_BYTES;
@@ -160,8 +248,18 @@ bool pix_session_restore(FILE *f)
         if (i >= PIX_FLASH_PAGES || (!first && i <= previous)) return false;
         first = false;
         previous = i;
-        void *page = flash_page(NULL, i);
-        if (!page || !(running && !io_failed) || fread(page, 1, 4096, f) != 4096) return false;
+        /* The save supplies a full page. Preserve any cached pointer that the
+         * ARM memory map already references, and avoid a redundant SD ROM read. */
+        if (!flash[i]) {
+            uint8_t *restored = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!restored || fread(restored, 1, 4096, f) != 4096) {
+                free(restored);
+                return false;
+            }
+            flash[i] = restored;
+        } else if (fread(flash[i], 1, 4096, f) != 4096) {
+            return false;
+        }
     }
     return false;
 }

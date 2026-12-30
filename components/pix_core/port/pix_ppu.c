@@ -58,14 +58,13 @@ static int rd_byte(Rd *r, uint32_t a) {
     return r->zero ? 0 : r->p[a & 0xfff];
 }
 
-static const uint8_t zeros[4096];
 // n bytes at a as one pointer, when they lie in one page (a page that does not exist reads as zeros); else 0.
 static const uint8_t *span(uint32_t a, uint32_t n) {
     if ((a & 0xfff) + n > 4096) return 0;
     int kind, area;
     pic_note(a & ~0xfffu);
     const uint8_t *p = armmem_lookup(a & ~0xfffu, &kind, &area);
-    return p ? p + (a & 0xfff) : kind == ARMMEM_ZERO ? zeros : 0;
+    return p ? p + (a & 0xfff) : kind == ARMMEM_ZERO ? pix_zero_page : 0;
 }
 
 // decodes the sprite table into M.spr; returns how many entries to look at, and whether any visible sprite blends.
@@ -89,8 +88,8 @@ static int decode(uint32_t seg, int level, int *blend_any) {
             int sh = BOX_SHIFT[attr >> 4 & 3], m = MATRICES + 16 * (sx >> 10);
             s->bw = s->w << sh; s->bh = s->h << sh;
             s->pa = s16at(m); s->pb = s16at(m + 2); s->pc = s16at(m + 4); s->pd = s16at(m + 6);
-            s->ox = (int32_t)(uint32_t)(u16at(m + 8) | u16at(m + 10) << 16);
-            s->oy = (int32_t)(uint32_t)(u16at(m + 12) | u16at(m + 14) << 16);
+            s->ox = (int32_t)(uint32_t)(u16at(m + 8) | (uint32_t)u16at(m + 10) << 16);
+            s->oy = (int32_t)(uint32_t)(u16at(m + 12) | (uint32_t)u16at(m + 14) << 16);
         } else { s->bw = s->w; s->bh = s->h; }
         s->left = PIX_W / 2 + x - s->bw / 2; s->top = PIX_H / 2 - y - s->bh / 2;
         if (s->left >= PIX_W || s->top >= PIX_H || s->left + s->bw <= 0 || s->top + s->bh <= 0) continue;

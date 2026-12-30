@@ -1,12 +1,21 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "h717_core.h"
 #include "h717_cpu.h"
+#ifdef H717_V2_TRIAL
+extern unsigned h717_trial_mode;
+#define V2_RENDER_ACTIVE (h717_trial_mode==4 || h717_trial_mode==5)
+#define V2_IDLE_ACTIVE (h717_trial_mode==1 || h717_trial_mode==5 || h717_trial_mode==9)
+#else
+#define V2_RENDER_ACTIVE 1
+#define V2_IDLE_ACTIVE 1
+#endif
 
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
 #ifdef ESP_PLATFORM
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_memory_utils.h"
 #endif
 
@@ -15,15 +24,39 @@ enum {
     ROM_PAGES = 4096, CACHE_SLOTS = 256, INDEX_SIZE = ROM_PAGES * 12, LCD_PIXELS = H717_C_LCD_PIXELS
 };
 
+#ifdef ESP_PLATFORM
+static void log_memory_region(const char *phase, const char *region,
+                              const void *address, size_t size)
+{
+    const char *heap = !address ? "unallocated" :
+                       esp_ptr_external_ram(address) ? "PSRAM" :
+                       esp_ptr_internal(address) ? "internal" : "other";
+    ESP_LOGI("h717_mem", "%s %s=%p bytes=%u heap=%s",
+             phase, region, address, (unsigned)size, heap);
+}
+#endif
+
 static const uint32_t boot_rom_base = UINT32_C(0x08000000);
-static const uint8_t default_boot_rom[65536] = {
+/* The synthetic reset stub ends at 0x45. Keep a second, all-zero
+ * chunk for reads/fetches from the rest of the 64 KiB guest image.
+ * Non-default checkpoint images always retain their full contents. */
+enum { BOOT_ROM_SIZE = 65536, BOOT_CHUNK = 128 };
+static const uint8_t boot_stub[2 * BOOT_CHUNK] = {
     [2] = 1, [3] = 0x20, [4] = 0x41, [7] = 8,
     [0x41] = 0xbf, [0x42] = 1, [0x43] = 0x20, [0x44] = 0xfe, [0x45] = 0xe7,
 };
 
+static bool boot_is_default(const uint8_t *image)
+{
+    if (memcmp(image, boot_stub, BOOT_CHUNK)) return false;
+    for (size_t i = BOOT_CHUNK; i < BOOT_ROM_SIZE; i += BOOT_CHUNK)
+        if (memcmp(image + i, boot_stub + BOOT_CHUNK, BOOT_CHUNK)) return false;
+    return true;
+}
+
 static bool boot_rom_address(uint32_t address)
 {
-    return address - boot_rom_base < sizeof default_boot_rom;
+    return address - boot_rom_base < BOOT_ROM_SIZE;
 }
 
 enum { SAVE_REGS = H717_C_SNSYS_REGS, SAVE_PAGES = 64 };
@@ -39,6 +72,9 @@ struct H717Machine {
     void *context;
     size_t image_size;
     uint8_t *pram, *sram, *mailbox, *index, *boot_image;
+    uint8_t *pram_window;
+    uint64_t pram_window_generation;
+    unsigned pram_window_dispatches;
     h717_c_registers *regs;
     uint32_t identity, index_crc, xip_base;
     H717Stats stats;
@@ -52,6 +88,7 @@ struct H717Machine {
     uint16_t *pixels;
     h717_c_lcd_checkpoint lcd;
     bool display_shown, last_display_enabled;
+    uint64_t last_pixel_cycle; /* Presentation hint only, excluded from guest state. */
     h717_c_timers timers;
     uint32_t battery_ctrl, battery_cmd, battery_sample;
     uint64_t battery_cycles;
@@ -76,6 +113,11 @@ struct H717Machine {
     uint64_t rtc_remainder;
     bool pmu_sleep, rtc_configured, power_down, pll_locked, wake_requested, wall_valid;
     uint8_t *flash_page, *flash_scratch;
+#if H717_GROUP_READ
+    uint8_t *span;
+    uint32_t span_page,span_next,span_start,span_end,span_len;
+    bool span_used,span_disabled;
+#endif
     size_t flash_tags[CACHE_SLOTS];
     bool flash_recent[CACHE_SLOTS / 2], flash_two_way, flash_fast_reads;
     bool aligned_sram, dispatch_batch;
@@ -379,13 +421,17 @@ void h717_destroy(H717Machine *m)
     for (unsigned i = 0; i < m->overlay_count; ++i)
         h717_c_ram_free(m->overlay[i].bytes, PAGE_SIZE);
     if (m->flash_page) h717_c_ram_free(m->flash_page, CACHE_SLOTS * PAGE_SIZE);
+#if H717_GROUP_READ
+    free(m->span);
+#endif
     if (m->flash_scratch) h717_c_ram_free(m->flash_scratch, PAGE_SIZE);
     if (m->pixels) h717_c_ram_free((uint8_t *)m->pixels, LCD_PIXELS * sizeof(*m->pixels));
     if (m->index) h717_c_ram_free(m->index, INDEX_SIZE);
-    if (m->boot_image) h717_c_ram_free(m->boot_image, sizeof default_boot_rom);
+    if (m->boot_image) h717_c_ram_free(m->boot_image, BOOT_ROM_SIZE);
     if (m->mailbox) h717_c_ram_free(m->mailbox, PAGE_SIZE);
     if (m->sram) h717_c_ram_free(m->sram, SRAM_SIZE);
     if (m->pram) h717_c_ram_free(m->pram, PRAM_SIZE);
+    if (m->pram_window) h717_c_ram_free(m->pram_window, 2 * H717_PRAM_WINDOW_SIZE);
 #ifdef ESP_PLATFORM
     h717_free(m, sizeof(*m), _Alignof(H717Machine));
 #else
@@ -402,6 +448,9 @@ H717Machine *h717_create_reader(H717Read read, void *context, size_t length)
 
     H717Machine *m = allocate_machine();
     if (!m) return NULL;
+#if H717_GROUP_READ
+    m->span_next=m->span_len=0;
+#endif
     for (size_t i = 0; i < CACHE_SLOTS; ++i) m->flash_tags[i] = SIZE_MAX;
     m->exception_order_hash = UINT64_C(0xcbf29ce484222325);
     m->ports[1].periodic = true;
@@ -409,11 +458,6 @@ H717Machine *h717_create_reader(H717Read read, void *context, size_t length)
     m->ports[1].half_period = 800000;
     m->battery_sample = 0x3ff;
     m->sysctrl.clk_ctrl = 1;
-#ifdef H717_XIP_SPLIT
-    /* Match Capybara cold-start defaults. Restored snapshots override both. */
-    m->timers.reload=1000;
-    m->pmu[2]=0x50;
-#endif
     m->te_deadline = UINT64_MAX;
     m->dispatch_batch = true;
     m->flash.config = 0x40;
@@ -452,11 +496,9 @@ H717Machine *h717_create_reader(H717Read read, void *context, size_t length)
     m->lcd.dirty = true;
 
     uint32_t index = read_le32(header + 44), data = read_le32(header + 48);
-    for (uint32_t i = 0; i < INDEX_SIZE; i += 12 * 128) {
-        if (!read_image(m, index + i, m->index + i, 12 * 128)) goto fail;
-        for (uint32_t j = i; j < i + 12 * 128; j += 12) {
-            if (!h717_c_rom_entry(m->index + j, data, length)) goto fail;
-        }
+    if (!read_image(m, index, m->index, INDEX_SIZE)) goto fail;
+    for (uint32_t i = 0; i < INDEX_SIZE; i += 12) {
+        if (!h717_c_rom_entry(m->index + i, data, length)) goto fail;
     }
     m->index_crc = crc32(m->index, INDEX_SIZE);
     m->pram_loaded = true;
@@ -478,6 +520,11 @@ H717Machine *h717_create_reader(H717Read read, void *context, size_t length)
     };
     m->regs = h717_c_registers_create(&initial);
     if (!m->regs) goto fail;
+#ifdef ESP_PLATFORM
+    log_memory_region("create", "PRAM", m->pram, PRAM_SIZE);
+    log_memory_region("create", "SRAM", m->sram, SRAM_SIZE);
+    log_memory_region("create", "ROM cache", m->flash_page, CACHE_SLOTS * PAGE_SIZE);
+#endif
     return m;
 
 fail:
@@ -859,6 +906,20 @@ void h717_clock_rebase(H717Machine *m)
     if (m) m->wall_valid = false;
 }
 
+#ifdef ESP_PLATFORM
+void h717_log_execution(const H717Machine *m)
+{
+    if (!m || !m->regs) return;
+    const h717_c_registers *r = m->regs;
+    const uint32_t sp = !r->mode && (r->control & 2) ? r->psp : r->msp;
+    ESP_LOGW("h717", "rom=%08x pc=%08x lr=%08x sp=%08x pending=%u sleep=%d error=%u heap=%u dma_max=%u",
+             (unsigned)m->identity, (unsigned)r->pc, (unsigned)r->lr, (unsigned)sp,
+             (unsigned)m->pending_cycles, sleeping(m), (unsigned)m->stats.error,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+}
+#endif
+
 void h717_stats(H717Machine *m, H717Stats *out)
 {
     if (!m || !out) return;
@@ -959,7 +1020,7 @@ bool h717_c_machine_checkpoint_load_core_lcd(H717Machine *m, const h717_c_checkp
         return false;
 
     const h717_c_checkpoint_field fields[] = {view->pram, view->sram, view->mailbox, view->boot_rom};
-    const size_t sizes[] = {PRAM_SIZE, SRAM_SIZE, PAGE_SIZE, sizeof default_boot_rom};
+    const size_t sizes[] = {PRAM_SIZE, SRAM_SIZE, PAGE_SIZE, BOOT_ROM_SIZE};
     uint8_t *staged[4] = {NULL};
     uint8_t *scratch = NULL;
     uint16_t *pixels = NULL;
@@ -999,19 +1060,42 @@ bool h717_c_machine_checkpoint_load_core_lcd(H717Machine *m, const h717_c_checkp
         !h717_c_checkpoint_decode_bus_io(view->peripherals, bus_io))
         goto done;
 
+#if defined(ESP_PLATFORM) && defined(H717_V2_TRIAL)
+    /* Only after all fields decode successfully. Preserve ownership and
+     * the common invalidation path. No speculative 64 KiB allocation. */
+    if (h717_trial_mode==6 && esp_ptr_internal(m->pram) && !esp_ptr_internal(staged[0]) &&
+        heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT) >= 49152 &&
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA) >= 32768) {
+        uint8_t *old=m->pram;
+        memcpy(old,staged[0],PRAM_SIZE);
+        m->pram=staged[0];
+        staged[0]=old;
+    }
+#endif
     h717_c_ram_free(m->pram, PRAM_SIZE);
     h717_c_ram_free(m->sram, SRAM_SIZE);
     h717_c_ram_free(m->mailbox, PAGE_SIZE);
-    if (m->boot_image) h717_c_ram_free(m->boot_image, sizeof default_boot_rom);
+    if (m->boot_image) h717_c_ram_free(m->boot_image, BOOT_ROM_SIZE);
     m->pram = staged[0];
     m->sram = staged[1];
+#ifdef ESP_PLATFORM
+    log_memory_region("restore", "PRAM", m->pram, PRAM_SIZE);
+    log_memory_region("restore", "SRAM", m->sram, SRAM_SIZE);
+#endif
     m->mailbox = staged[2];
+    if (boot_is_default(staged[3])) {
+        h717_c_ram_free(staged[3], BOOT_ROM_SIZE);
+        staged[3] = NULL;
+    }
     m->boot_image = staged[3];
     ++m->pram_generation;
     for (unsigned i = 0; i < m->overlay_count; ++i)
         h717_c_ram_free(m->overlay[i].bytes, PAGE_SIZE);
     memcpy(m->overlay, pages.pages, pages.count * sizeof(*m->overlay));
     m->overlay_count = pages.count;
+#if H717_GROUP_READ
+    m->span_next=m->span_len=0;
+#endif
     for (size_t i = 0; i < CACHE_SLOTS; ++i) m->flash_tags[i] = SIZE_MAX;
     memset(m->flash_recent, 0, sizeof m->flash_recent);
 
@@ -1223,11 +1307,15 @@ static void checkpoint_pair(CheckpointStream *stream, uint32_t a, uint32_t b)
 static void checkpoint_mem(CheckpointStream *stream, const uint8_t *bytes, size_t length)
 {
     checkpoint_text(stream, "[");
-    for (size_t begin = 0; stream->good && begin < length; begin += 1024) {
+    /* NULL represents the synthetic boot image. Chunk boundaries are
+     * invisible in the serialized array, including its separators. */
+    const size_t chunk = bytes ? 1024 : BOOT_CHUNK;
+    for (size_t begin = 0; stream->good && begin < length; begin += chunk) {
         if (begin) checkpoint_text(stream, ",");
         size_t count = length - begin;
-        if (count > 1024) count = 1024;
-        size_t written = h717_c_json_encode_bytes(bytes + begin, count, stream->scratch);
+        if (count > chunk) count = chunk;
+        const uint8_t *src = bytes ? bytes + begin : boot_stub + (begin ? BOOT_CHUNK : 0);
+        size_t written = h717_c_json_encode_bytes(src, count, stream->scratch);
         checkpoint_emit(stream, stream->scratch + 1, written - 2);
     }
     checkpoint_text(stream, "]");
@@ -1338,7 +1426,7 @@ static void checkpoint_payload(CheckpointStream *stream, const H717Machine *m,
     checkpoint_text(stream, ",\"mailbox\":");
     checkpoint_mem(stream, m->mailbox, PAGE_SIZE);
     checkpoint_text(stream, ",\"boot_rom\":");
-    checkpoint_mem(stream, m->boot_image ? m->boot_image : default_boot_rom, sizeof default_boot_rom);
+    checkpoint_mem(stream, m->boot_image, BOOT_ROM_SIZE);
     checkpoint_text(stream, ",\"boot_hidden\":");
     checkpoint_bool(stream, m->boot_rom_hidden);
     checkpoint_text(stream, ",\"bus_pc\":");
@@ -1428,6 +1516,32 @@ void h717_c_machine_copy_display(const H717Machine *m, uint16_t *out)
     else memset(out, 0, LCD_PIXELS * sizeof(*out));
 }
 
+unsigned h717_display_progress(const H717Machine *m)
+{
+    if (!m || !m->lcd.enabled) return 0;
+    if (m->lcd.frames) return 100;
+    if (!m->last_pixel_cycle || !m->lcd.dirty) return 0;
+    if (m->lcd.command != 0x2c || m->lcd.columns[0] != 2 || m->lcd.columns[1] != 129 ||
+        m->lcd.rows[0] != 1 || m->lcd.rows[1] != 128) return 1;
+    unsigned x = m->lcd.x, y = m->lcd.y;
+    if (x < 2 || x > 129 || y < 1 || y > 128) return 1;
+    return 1 + ((y - 1) * 128 + x - 2) * 98 / 16384;
+}
+
+bool h717_frame_due(const H717Machine *m, uint32_t last_frame, uint64_t elapsed_us)
+{
+    if (!m) return false;
+    if (!m->display_shown || m->last_display_enabled != m->lcd.enabled) return true;
+    if (!m->lcd.dirty) return false;
+    if ((uint32_t)m->lcd.frames != last_frame) return true;
+    /* A full-window RAMWR can take millions of guest instructions. A slow
+     * but active transfer must not be mistaken for a stalled panel. */
+    bool full = m->lcd.command == 0x2c && m->lcd.columns[0] == 2 &&
+                m->lcd.columns[1] == 129 && m->lcd.rows[0] == 1 && m->lcd.rows[1] == 128;
+    if (elapsed_us < 40000u) return false;
+    return !full || sleeping(m) || m->stats.cycles - m->last_pixel_cycle >= 192000u;
+}
+
 bool h717_frame(H717Machine *m, uint16_t *out)
 {
     if (!m || !out) return false;
@@ -1475,6 +1589,7 @@ static void panel_write(H717Machine *m, uint8_t byte)
     if (x >= 2 && x < 130 && y >= 1 && y < 129) {
         m->pixels[(size_t)(y - 1) * 128 + x - 2] = (uint16_t)((m->lcd.high << 8) | byte);
         m->lcd.dirty = true;
+        m->last_pixel_cycle = m->stats.cycles;
     }
     if (x >= m->lcd.columns[1]) {
         m->lcd.x = m->lcd.columns[0];
@@ -1530,6 +1645,9 @@ bool h717_rom_cache_ab(H717Machine *m, bool enable)
 {
     if (!m) return false;
     m->flash_two_way = enable && glacier_pram_matches(m);
+#if H717_GROUP_READ
+    m->span_next=m->span_len=0;
+#endif
     for (size_t i = 0; i < CACHE_SLOTS; ++i) m->flash_tags[i] = SIZE_MAX;
     memset(m->flash_recent, 0, sizeof m->flash_recent);
     return m->flash_two_way;
@@ -1540,25 +1658,45 @@ void h717_c_machine_quiet_metrics(H717Machine *m, bool quiet)
     if (m) m->quiet_metrics = quiet;
 }
 
-#ifdef ESP_PLATFORM
-/* Call only from the owning task between steps. PRAM contents and generation
- * are unchanged; no guest-visible memory address or checkpoint field moves. */
-bool h717_c_machine_place_pram_internal(H717Machine *m, size_t reserve)
+bool h717_pram_window_ab(H717Machine *m, bool enable)
 {
-    if (!m || !m->pram) return false;
-    if (esp_ptr_internal(m->pram)) return true;
-    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-    size_t free_size = heap_caps_get_free_size(caps);
-    if (free_size < PRAM_SIZE || free_size - PRAM_SIZE < reserve ||
-        heap_caps_get_largest_free_block(caps) < PRAM_SIZE) return false;
-    uint8_t *copy = heap_caps_malloc(PRAM_SIZE, caps);
-    if (!copy) return false;
-    memcpy(copy, m->pram, PRAM_SIZE);
-    h717_c_ram_free(m->pram, PRAM_SIZE);
-    m->pram = copy;
+    if (!m) return false;
+    const size_t bytes = 2 * H717_PRAM_WINDOW_SIZE;
+    if (!enable) {
+        if (m->pram_window) h717_c_ram_free(m->pram_window, bytes);
+        m->pram_window = NULL;
+        return true;
+    }
+    if (!m->pram_window) {
+#ifdef ESP_PLATFORM
+        const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+        const uint32_t dma = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA;
+        if (heap_caps_get_free_size(caps) < bytes + 32768u ||
+            heap_caps_get_largest_free_block(dma) < 24576u) return false;
+        m->pram_window = heap_caps_malloc(bytes, caps);
+        if (m->pram_window && heap_caps_get_largest_free_block(dma) < 24576u) {
+            h717_c_ram_free(m->pram_window, bytes);
+            m->pram_window = NULL;
+        }
+#else
+        m->pram_window = h717_c_ram_alloc(bytes);
+#endif
+        if (!m->pram_window) return false;
+    }
+    memcpy(m->pram_window, m->pram + H717_PRAM_WINDOW_FIRST, H717_PRAM_WINDOW_SIZE);
+    memcpy(m->pram_window + H717_PRAM_WINDOW_SIZE, m->pram + H717_PRAM_WINDOW_SECOND,
+           H717_PRAM_WINDOW_SIZE);
+    m->pram_window_generation = m->pram_generation;
+#ifdef ESP_PLATFORM
+    log_memory_region("enable", "PRAM window", m->pram_window, bytes);
+#endif
     return true;
 }
-#endif
+
+unsigned h717_pram_window_dispatches(const H717Machine *m)
+{
+    return m ? m->pram_window_dispatches : 0;
+}
 
 bool h717_lab_metrics(const H717Machine *m, uint32_t out[7])
 {
@@ -1583,6 +1721,19 @@ bool h717_glacier_exec_bench_available(void)
 #endif
 }
 
+#ifdef H717_JQ_TRIAL
+static unsigned jq_mode, jq_fill, jq_chain, jq_init,jq_crc;
+void h717_jq_select(unsigned mode) { jq_mode=mode; jq_fill=jq_chain=jq_init=jq_crc=0; }
+void h717_jq_counts(unsigned *out) { out[0]=jq_fill;out[1]=jq_chain;out[2]=jq_init;out[3]=jq_crc; }
+#define JQ_ENABLED(bit) (jq_mode & (bit))
+#define JQ_ADD(counter,n) ((counter)+=(n))
+#else
+#define JQ_ENABLED(bit) 1
+#define JQ_ADD(counter,n) ((void)0)
+#endif
+#if H717_GROUP_READ
+#include "rom_span.inc"
+#endif
 static const uint8_t *read_flash_page(H717Machine *m, size_t page)
 {
     for (unsigned i = 0; i < m->overlay_count && m->overlay[i].page <= page; ++i)
@@ -1598,7 +1749,12 @@ static const uint8_t *read_flash_page(H717Machine *m, size_t page)
     }
     if (m->flash_tags[slot] != page) {
         ++m->flash_metrics[1];
-        if (!m->flash_page) m->flash_page = h717_c_ram_alloc(CACHE_SLOTS * PAGE_SIZE);
+        if (!m->flash_page) {
+            m->flash_page = h717_c_ram_alloc(CACHE_SLOTS * PAGE_SIZE);
+#ifdef ESP_PLATFORM
+            log_memory_region("first miss", "ROM cache", m->flash_page, CACHE_SLOTS * PAGE_SIZE);
+#endif
+        }
         if (!m->flash_scratch) m->flash_scratch = h717_c_ram_alloc(PAGE_SIZE);
         if (!m->flash_page || !m->flash_scratch) {
             m->stats.error = 3;
@@ -1608,11 +1764,37 @@ static const uint8_t *read_flash_page(H717Machine *m, size_t page)
         uint32_t read_ticks = 0, decode_ticks = 0, crc_ticks = 0;
         bool play = atomic_load_explicit(&play_ccount_enabled, memory_order_relaxed);
         size_t size = read_le32(entry + 4);
-        bool ok = h717_c_rom_fill_profiled(m->read, m->context, m->image_size,
+        uint32_t *crc_out=play ? &crc_ticks : NULL;
+#ifdef H717_JQ_TRIAL
+        crc_out=&crc_ticks;
+#endif
+        H717Read reader=m->read;
+        void *ctx=m->context;
+#if H717_GROUP_READ
+        if (JQ_ENABLED(2)) {
+            m->span_page=page;
+            m->span_used=false;
+            reader=span_read;
+            ctx=m;
+        }
+#endif
+        bool ok = h717_c_rom_fill_profiled(reader, ctx, m->image_size,
                                       read_le32(entry), size, read_le32(entry + 8),
                                       m->flash_scratch, m->flash_page + slot * PAGE_SIZE,
                                       &m->flash_tags[slot], page,
-                                      &read_ticks, &decode_ticks, play ? &crc_ticks : NULL);
+                                      &read_ticks, &decode_ticks, crc_out);
+#if H717_GROUP_READ
+        if (!ok && reader==span_read && m->span_used) {
+            /* CRC/decode failures get exactly one independent page read. */
+            m->span_len=0;
+            m->span_disabled=true;
+            ok=h717_c_rom_fill_profiled(m->read,m->context,m->image_size,
+                read_le32(entry),size,read_le32(entry+8),m->flash_scratch,
+                m->flash_page+slot*PAGE_SIZE,&m->flash_tags[slot],page,
+                &read_ticks,&decode_ticks,crc_out);
+        }
+#endif
+        JQ_ADD(jq_crc,crc_ticks);
         m->flash_metrics[2] += read_ticks;
         m->flash_metrics[3] += decode_ticks;
         if (bench_active()) {
@@ -1634,6 +1816,10 @@ static const uint8_t *read_flash_page(H717Machine *m, size_t page)
     return m->flash_page + slot * PAGE_SIZE;
 }
 
+#if H717_V3
+static inline bool v3_normal(const H717Machine *m);
+static bool can_run_2bit(const H717Machine *m, uint32_t cycles);
+#endif
 static bool run_xip(H717Machine *m, h717_c_state *state, uint32_t budget, uint32_t limit)
 {
     size_t offset;
@@ -1645,7 +1831,6 @@ static bool run_xip(H717Machine *m, h717_c_state *state, uint32_t budget, uint32
      * scheduler has a chance to advance the guest clock. */
     if (m->te_enabled && offset / PAGE_SIZE == m->te_offset / PAGE_SIZE)
         budget = 1;
-#ifdef H717_XIP_SPLIT
     /* Copy the first half before fetching another page (possible eviction).
      * Match contiguous XIP decode for wide direct branches only. */
     if (page && (offset & (PAGE_SIZE-1))==PAGE_SIZE-2 &&
@@ -1663,6 +1848,11 @@ static bool run_xip(H717Machine *m, h717_c_state *state, uint32_t budget, uint32
                                   budget?1:0,limit);
             return true;
         }
+    }
+#if H717_V3
+    if (page && budget > 1 && v3_normal(m) && can_run_2bit(m, 1)) {
+        h717_c_run_xip_chain(state, page, offset, m->sram, SRAM_SIZE, budget, limit);
+        return true;
     }
 #endif
     if (page) h717_c_run_xip_page(state, page, offset, m->sram, SRAM_SIZE, budget, limit);
@@ -2011,8 +2201,8 @@ static bool access_memory_impl(H717Machine *m, const h717_c_ram_bus *bus, uint32
                 size_t offset = address - boot_rom_base + i;
                 if (m->boot_rom_hidden && offset >= 0x8000 && offset < 0xc000)
                     offset &= 0x3fff;
-                if (offset < sizeof default_boot_rom)
-                    result |= (uint32_t)(m->boot_image ? m->boot_image : default_boot_rom)[offset] << (8 * i);
+                if (offset < (m->boot_image ? BOOT_ROM_SIZE : BOOT_CHUNK))
+                    result |= (uint32_t)(m->boot_image ? m->boot_image : boot_stub)[offset] << (8 * i);
             }
             *value = result;
         }
@@ -2123,9 +2313,56 @@ static void step_reg_write(h717_c_state *state, unsigned reg, uint32_t value)
     else state->pc = value & ~UINT32_C(1);
 }
 
+#if defined(H717_CFG_METRICS) && H717_CFG_BOOT && H717_CFG_COLOR
+#define SPEED_TRACE 1
+#ifdef H717_NEXT_TRIAL
+#ifdef H717_BLOCK_TRIAL
+static unsigned block_mode;
+static uint64_t block_data[10];
+#define BLOCK_ON(bit) (block_mode & (bit))
+void h717_block_select(unsigned mode) {
+    block_mode=mode;
+    memset(block_data,0,sizeof block_data);
+}
+void h717_block_read(uint64_t *v) { memcpy(v,block_data,sizeof block_data); }
+#endif
+static unsigned next_mode;
+static uint64_t next_stats[8];
+void h717_next_select(unsigned mode) {
+    static const unsigned mask[]={0,1,2,4,7};
+    next_mode=mode<5 ? mask[mode] : 0;
+    memset(next_stats,0,sizeof next_stats);
+}
+void h717_next_read(uint64_t *out) { memcpy(out,next_stats,sizeof next_stats); }
+#endif
+static unsigned speed_mode;
+#if H717_CFG_ADDRESS
+static uint64_t speed_stats[13];
+#else
+static uint64_t speed_stats[10];
+#endif
+static bool speed_nested;
+void h717_speed_select(unsigned mode) {
+    speed_mode=mode==4 ? 7 : mode;
+    memset(speed_stats,0,sizeof speed_stats);
+}
+void h717_speed_read(uint64_t *out) { memcpy(out,speed_stats,sizeof speed_stats); }
+#endif
 static bool access_memory(H717Machine *m, const h717_c_ram_bus *bus, uint32_t address,
                           unsigned width, bool write, uint32_t *value)
 {
+#ifdef SPEED_TRACE
+    /* Count outer peripheral accesses, including bit-band aliases, once. */
+    if (!speed_nested && (address >> 28 == 4 || address >> 28 == 14)) {
+        speed_nested=true;
+        uint32_t start=h717_c_host_cycle_count();
+        bool ok=access_memory_impl(m,bus,address,width,write,value);
+        speed_stats[1]+=(uint32_t)(h717_c_host_cycle_count()-start);
+        ++speed_stats[0];
+        speed_nested=false;
+        return ok;
+    }
+#endif
     if (!m->cost_sample || m->cost_nested)
         return access_memory_impl(m, bus, address, width, write, value);
     m->cost_nested = true;
@@ -2710,6 +2947,7 @@ void h717_c_machine_set_exception_trace(H717Machine *m,
     m->exception_trace_context = context;
 }
 
+#if !H717_V3_PLAYER
 static void advance_te_wait(H717Machine *m)
 {
     uint32_t address;
@@ -2766,6 +3004,8 @@ static void advance_te_wait(H717Machine *m)
     bench_sample_end(&te_sample);
     m->te_cycles += advanced;
 }
+
+#endif
 
 uint64_t h717_countdown_calls(const H717Machine *m)
 {
@@ -2828,6 +3068,24 @@ static uint32_t step_countdown(H717Machine *m, uint32_t budget)
                 m->uart.host_tx.count<UART_LINE-32 && m->pram_generation==generation &&
                 regs->pc==pc && !regs->itstate);
             return done;
+        }
+    }
+#endif
+#if H717_V2_EXEC || defined(H717_V2_TRIAL)
+    /* Exact SUBS/NOP/taken BPL triplets. End at the next scheduler tick,
+     * never across it. Exclude timed replay and leave partial trips to CX. */
+    if (V2_IDLE_ACTIVE && m->te_deadline==UINT64_MAX && m->dispatch_batch &&
+        !(m->pending_cycles&3) && m->pending_cycles<256 && !m->irq_ready &&
+        !m->stats.error && !regs->mode && !m->cost_sample) {
+        unsigned n=(256-m->pending_cycles)/4;
+        if (counter>=n && budget>=3*n) {
+            regs->r[0]=counter-n;
+            regs->xpsr=(regs->xpsr&0x0fffffffu)|0x20000000u|(counter==n?0x40000000u:0);
+            m->bus_pc=pc+4;
+            m->stats.instructions+=3*n;
+            m->countdown_skipped+=3*n;
+            finish_machine_cycles(m,4*n);
+            return 3*n;
         }
     }
 #endif
@@ -3030,6 +3288,9 @@ uint64_t h717_glacier_palette_pairs(const H717Machine *m)
     return m ? m->palette_pairs : 0;
 }
 
+static uint32_t render_palette_pair(H717Machine *m, uint32_t budget, uint32_t sp,
+                                    bool active, bool keyed);
+
 static uint32_t step_palette_pair(H717Machine *m, uint32_t budget)
 {
     if (!m->palette_enabled) return 0;
@@ -3044,7 +3305,14 @@ static uint32_t step_palette_pair(H717Machine *m, uint32_t budget)
         m->palette_generation = m->pram_generation;
         m->palette_entry_sp = sp;
     }
-    if (!m->palette_active || regs->pc != 0x64dc || m->halted || m->reset_requested ||
+    return render_palette_pair(m, budget, sp, m->palette_active, m->palette_variant);
+}
+
+static uint32_t render_palette_pair(H717Machine *m, uint32_t budget, uint32_t sp,
+                                    bool active, bool keyed)
+{
+    h717_c_registers *regs = m->regs;
+    if (!active || regs->pc != 0x64dc || m->halted || m->reset_requested ||
         regs->itstate || m->dial_count || m->wake_requested || m->dma.irq || m->flash_error ||
         m->uart.host_tx.count > UART_LINE || (m->irq_ready && !regs->primask) ||
         (sp & 3) || sp > UINT32_MAX - 40) return 0;
@@ -3060,7 +3328,7 @@ static uint32_t step_palette_pair(H717Machine *m, uint32_t budget)
     uint32_t steps = 16 - (uint32_t)first_keyed - (uint32_t)second_keyed;
     uint32_t cycles = 25 - 2 * (uint32_t)first_keyed - (uint32_t)second_keyed;
     if (budget < steps || m->pending_cycles + cycles >= 256 ||
-        (!m->palette_variant && (first_keyed || second_keyed || (dst & 3)))) return 0;
+        (!keyed && (first_keyed || second_keyed || (dst & 3)))) return 0;
 
     uint32_t old = read_le32(destination);
     uint32_t low = first_keyed ? old & 0xffff :
@@ -3149,7 +3417,14 @@ static uint32_t try_glacier_renderer(H717Machine *m, uint32_t budget)
 
 static bool renderer_gate_skips(const H717Machine *m);
 
-uint32_t h717_c_machine_try_glacier_pair(H717Machine *m, uint32_t budget)
+/* These optional legacy hooks are off in the AMOLED player. Keep them
+ * callable but favour size over inlining in the trial firmware. */
+#if H717_NR && defined(__XTENSA__) && defined(__GNUC__) && !defined(__clang__)
+#define NR_LEGACY __attribute__((optimize("Os")))
+#else
+#define NR_LEGACY
+#endif
+NR_LEGACY uint32_t h717_c_machine_try_glacier_pair(H717Machine *m, uint32_t budget)
 {
     if (m && renderer_gate_skips(m)) return 0;
     PlayScope scope = play_scope();
@@ -3639,7 +3914,7 @@ static uint32_t blitter_xip(H717Machine *m, uint32_t budget)
     return steps;
 }
 
-uint32_t h717_c_machine_try_blitter(H717Machine *m, uint32_t budget)
+NR_LEGACY uint32_t h717_c_machine_try_blitter(H717Machine *m, uint32_t budget)
 {
     if (!m || !m->native_blitter || m->native_blitter_generation != m->pram_generation ||
         !budget || m->stats.error || m->regs->mode != 0) return 0;
@@ -4140,10 +4415,51 @@ static uint32_t glacier_2bit_prefix(H717Machine *m, uint32_t budget)
 
 #endif
 
+#include "region2.inc"
+
+#ifndef H717_DISABLE_RENDER_BLOCKS
+/* The entire block stays within one peripheral tick. Replay deadlines
+ * and single stepping retain the exact instruction path. */
+static unsigned glacier_render_blocks(H717Machine *m, unsigned budget)
+{
+    h717_c_registers *regs = m->regs;
+    if (regs->r[10] > 3 || m->te_deadline != UINT64_MAX || !m->dispatch_batch ||
+        m->palette_enabled || m->native_blitter || m->pair_enabled ||
+        !can_run_2bit(m, 0) || !glacier_pram_matches(m)) return 0;
+
+    unsigned done = 0;
+    while (done < budget) {
+        unsigned steps;
+        if (regs->pc == 0x64dc) {
+            if (regs->r[10] || !can_run_2bit(m, 26) || (regs->r[5] & 3)) break;
+            uint32_t sp = regs->control & 2 ? regs->psp : regs->msp;
+            steps = render_palette_pair(m, budget - done, sp, true, true);
+        } else if (regs->pc == 0x648c || regs->pc == 0x648e || regs->pc == 0x64b0) {
+            if (!can_run_2bit(m, 30)) break;
+            steps = region2(m, budget - done);
+        } else break;
+        if (!steps) break;
+        done += steps;
+    }
+    return done;
+}
+#endif
+
+#if H717_V2_INNER
+#include "pair_v2.inc"
+#endif
+
 uint32_t h717_c_machine_try_glacier_2bit(H717Machine *m, uint32_t budget)
 {
     if (!m || !m->glacier_2bit_enabled || m->stats.error || budget < 2 ||
         m->regs->pc < 0x648c || m->regs->pc > 0x6700) return 0;
+#if !defined(H717_DISABLE_RENDER_BLOCKS) && !defined(H717_REGION_AB)
+    unsigned block_steps = glacier_render_blocks(m, budget);
+    if (block_steps) {
+        m->glacier_2bit_steps += block_steps;
+        return block_steps;
+    }
+#endif
 #ifdef H717_RENDERER_PREFIX
     uint32_t completed = glacier_2bit_prefix(m, budget);
     uint32_t skipped = completed ? 0 : glacier_2bit_skip(m, budget);
@@ -4164,6 +4480,18 @@ uint32_t h717_c_machine_try_glacier_2bit(H717Machine *m, uint32_t budget)
             if (completed && m->palette_enabled && (pc == 0x64dc || pc == 0x66f0 || pc == 0x66fc))
                 break;
             bool verified = m->renderer_verified && m->renderer_verified_generation == m->pram_generation;
+#if H717_V2_INNER
+            /* An entry here may be reached from the middle of a pair,
+             * after the top-level renderer had declined the original PC. */
+            if (!r->r[10] && (pc==0x648c || pc==0x648e || pc==0x64b0 || pc==0x64dc)) {
+                unsigned n=pair_v2(m,pc,budget-completed);
+                if (n) {
+                    completed+=n;
+                    if (verified) m->renderer_verified_steps+=n;
+                    continue;
+                }
+            }
+#endif
             if ((pc >= 0x648e && pc <= 0x64d4 && r->r[10]) || !glacier_2bit_opcode_matches(m, pc, verified))
                 break;
             uint32_t *sp = r->control & 2 ? &r->psp : &r->msp;
@@ -4186,8 +4514,26 @@ uint32_t h717_c_machine_try_glacier_2bit(H717Machine *m, uint32_t budget)
     return completed;
 }
 
-#ifdef H717_REGION_AB
-#include "region2.inc"
+
+#if H717_GLACIER_CFG
+#include "glacier_region.inc"
+#if H717_V3
+#include "v3_regions.inc"
+#endif
+#endif
+#ifndef H717_BLOCK_TRIAL
+#define BLOCK_ON(bit) 1
+#endif
+#ifdef H717_NEXT_TRIAL
+#define NEXT_ON(bit) (next_mode & (bit))
+#else
+#define NEXT_ON(bit) 1
+#endif
+#if H717_BLOCK_LINK && defined(H717_LINK_TEST)
+static unsigned test_live_links;
+#endif
+#ifdef H717_NR_PROFILE
+#include "nr_profile.inc"
 #endif
 #if defined(H717_STEP_IRAM) && defined(__XTENSA__)
 __attribute__((section(".iram1.h717_step")))
@@ -4204,12 +4550,25 @@ int h717_step(H717Machine *m, uint32_t budget)
     };
     bool sampling = atomic_load_explicit(&pc_sampling, memory_order_relaxed);
     PlayScope whole_step = play_scope();
+#if H717_BLOCK_LINK
+    /* One CPU owner. Hook configuration is fixed for this invocation.
+     * Never cache an address or instruction across a bus access. */
+    const bool link = BLOCK_ON(1) && !sampling && !m->hook_filter &&
+        !m->native_blitter && !m->pair_enabled && !m->palette_enabled &&
+        !m->recomp_enabled && !bench_active() &&
+        m->dispatch_batch;
+#endif
     BenchSample loop = {0};
     for (; budget; bench_loop_mark(&loop, BENCH_LOOP_SECTIONS)) {
-#ifdef H717_REGION_AB
-        if (budget>1 && m->stats.cycles>=m->te_deadline) break;
-#endif
+        if (budget > 1 && m->stats.cycles >= m->te_deadline) break;
         loop = bench_loop_begin();
+#ifdef H717_NR_PROFILE
+        NrSample trace={0};
+        if (nr_rows && !(++nr_seq%127)) {
+            trace.pc=m->regs->pc;
+            trace.start=h717_c_host_cycle_count();
+        }
+#endif
         if (!sampling) {
             budget -= step_countdown(m, budget);
             if (!budget) break;
@@ -4223,9 +4582,11 @@ int h717_step(H717Machine *m, uint32_t budget)
             m->wake_requested = false;
             wake(m, true);
         }
+#if !H717_V3_PLAYER
         PlayScope te = play_scope();
         advance_te_wait(m);
         play_end(te, 3);
+#endif
         bench_loop_mark(&loop, 3);
         if (m->reset_requested) {
             uint64_t cycles = m->stats.cycles;
@@ -4274,21 +4635,188 @@ int h717_step(H717Machine *m, uint32_t budget)
             }
         }
         bench_loop_mark(&loop, 4);
+#if H717_V3
+        if (!sampling && regs->pc - V3_WAIT < 32) {
+            unsigned done = v3_poll(m, budget);
+            if (done) {
+                budget -= done;
+                continue;
+            }
+        }
+#endif
 #ifdef H717_REGION_AB
         if (!sampling && region_on && (regs->pc==0x648c || regs->pc==0x648e || regs->pc==0x64b0)) {
             unsigned n=region2(m,budget);
             if(n){budget-=n;continue;}
         }
 #endif
-        uint32_t pair_steps = sampling ? 0 : h717_c_machine_try_blitter(m, budget);
-        if (!pair_steps && !sampling) pair_steps = h717_c_machine_try_glacier_pair(m, budget);
-        if (!pair_steps && !sampling) pair_steps = h717_c_machine_try_glacier_2bit(m, budget);
-        if (!pair_steps && !sampling) pair_steps = h717_c_machine_try_aot(m, budget);
+        uint32_t pair_steps=0;
+#if H717_V3_PLAYER
+        /* Only this renderer is enabled at ROM load. Pair, blitter and
+         * experimental recompilation are opt-in via the bench harness. */
+        if (!sampling && m->glacier_2bit_enabled && regs->pc-0x648cu <= 0x274u)
+            pair_steps = h717_c_machine_try_glacier_2bit(m, budget);
+#else
+#if H717_NEXT_DISPATCH
+        if (NEXT_ON(4)) {
+            /* Preserve precedence and every active hook. The pair hook
+             * also owns palette mode, even when pair mode is disabled. */
+            if (!sampling) {
+                if (m->native_blitter) pair_steps=h717_c_machine_try_blitter(m,budget);
+                if (!pair_steps && (m->pair_enabled || m->palette_enabled))
+                    pair_steps=h717_c_machine_try_glacier_pair(m,budget);
+                if (!pair_steps && m->glacier_2bit_enabled && regs->pc-0x648cu<=0x274u)
+                    pair_steps=h717_c_machine_try_glacier_2bit(m,budget);
+                if (!pair_steps && m->recomp_enabled) pair_steps=h717_c_machine_try_aot(m,budget);
+            }
+        } else
+#endif
+        {
+            pair_steps = sampling ? 0 : h717_c_machine_try_blitter(m, budget);
+            if (!pair_steps && !sampling) pair_steps = h717_c_machine_try_glacier_pair(m, budget);
+            if (!pair_steps && !sampling) pair_steps = h717_c_machine_try_glacier_2bit(m, budget);
+            if (!pair_steps && !sampling) pair_steps = h717_c_machine_try_aot(m, budget);
+        }
+#endif
         if (pair_steps) {
-            budget -= pair_steps;
+#ifdef H717_NR_PROFILE
+            nr_record(trace,1,pair_steps,0,0);
+#endif
+            budget-=pair_steps;
             continue;
         }
         bench_loop_mark(&loop, 5);
+#if H717_BLOCK_LINK
+dispatch_next:
+#endif
+        (void)0;
+#if H717_GLACIER_CFG
+        if (!sampling && (
+#if H717_JQ_CHAIN
+                          ((regs->pc==0xaee || regs->pc==0x3cdc) && JQ_ENABLED(1)) ||
+#endif
+                          regs->pc == 0x6c04 || regs->pc == 0x6c48 ||
+                          regs->pc == 0x648c || regs->pc == 0x64d0
+#if H717_V2_RENDER || defined(H717_V2_TRIAL)
+                          || (regs->pc == 0x64a4 && V2_RENDER_ACTIVE)
+#endif
+#if H717_CFG_UNPACK
+                          || (regs->pc == 0x6c28 && BLOCK_ON(2))
+#endif
+#if H717_CFG_PALETTE
+                          || regs->pc == 0x6cd0 || regs->pc == 0x6e7a
+#endif
+#if H717_CFG_ADDRESS
+                          || regs->pc == 0x25c4
+#endif
+#if H717_NR
+                          || (regs->pc==0x2600 && JQ_ENABLED(8))
+#endif
+#if H717_CFG_BOOT
+                          || regs->pc == 0x2602
+#endif
+#if H717_CFG_COLOR
+                          || regs->pc == 0x6e86
+#endif
+#if H717_NEXT_BOOT
+                          || (regs->pc == 0x291c && NEXT_ON(1))
+#endif
+#if H717_NEXT_RGB
+                          || (regs->pc == 0x6e06 && NEXT_ON(2))
+#endif
+                         )
+#ifdef H717_CFG_METRICS
+            && cfg_enabled
+#endif
+            ) {
+#ifdef H717_CFG_METRICS
+            uint32_t ct=h717_c_host_cycle_count();
+#endif
+#ifdef SPEED_TRACE
+            unsigned region=regs->pc==0x2602?1:regs->pc==0x6e86?2:0;
+#if H717_CFG_ADDRESS
+            if (regs->pc==0x25c4) region=4;
+#endif
+            if (!region || (speed_mode & region)) {
+#endif
+#if defined(H717_NEXT_TRIAL) || H717_NR
+            uint32_t entry=regs->pc;
+#endif
+            unsigned n=cfg_execute(m,budget);
+#if H717_V3
+            if (n && budget - n >= 10)
+                n += v3_follow(m, entry, budget - n);
+#else
+#if H717_NR && H717_CFG_PALETTE && H717_NEXT_RGB && H717_CFG_COLOR
+            /* A key comparison or palette load may feed the blend directly.
+             * Its own guard validates every byte and remaining cycle budget. */
+            if (JQ_ENABLED(8) && n && !m->hook_filter && !m->native_blitter &&
+                !m->recomp_enabled && !m->pair_enabled && !m->palette_enabled &&
+                !m->irq_ready && !m->cost_sample &&
+                ((entry==0x6cd0 && regs->pc==0x6e06 && NEXT_ON(2) && budget-n>=58) ||
+                 (entry==0x6e7a && regs->pc==0x6e86 && budget-n>=28))) {
+                unsigned more=cfg_execute(m,budget-n);
+                n+=more;
+                JQ_ADD(jq_chain,more);
+            }
+#endif
+#if H717_JQ_CHAIN && H717_CFG_UNPACK
+            /* The only permitted edges are blend -> store -> unpack.
+             * The successor rechecks its own deadline, code and SRAM
+             * bounds. Never follow TBB or chain past a peripheral tick. */
+            if (JQ_ENABLED(1) && n && budget-n>=11 && !m->hook_filter &&
+#if H717_NR
+                entry!=0x2600 &&
+#endif
+                !m->native_blitter && !m->recomp_enabled && !m->pair_enabled &&
+                !m->palette_enabled && !m->irq_ready && !m->cost_sample &&
+                (regs->pc==0x6c04 || (regs->pc==0x6c28 && BLOCK_ON(2)))) {
+                unsigned k=cfg_execute(m,budget-n);
+                n+=k;
+                JQ_ADD(jq_chain,k);
+            }
+#endif
+#endif /* H717_V3 */
+#ifdef H717_NEXT_TRIAL
+#ifdef H717_BLOCK_TRIAL
+            if (entry==0x6c28) {
+                ++block_data[1]; block_data[2]+=n;
+                block_data[3]+=(uint32_t)(h717_c_host_cycle_count()-ct);
+            }
+#endif
+            if (entry==0x291c || entry==0x6e06) {
+                unsigned ix=entry==0x291c?0:3;
+                ++next_stats[ix];
+                next_stats[ix+1]+=n;
+                next_stats[ix+2]+=(uint32_t)(h717_c_host_cycle_count()-ct);
+            }
+#endif
+#ifdef SPEED_TRACE
+            if (region) {
+                unsigned ix=region==1?4:region==2?7:10;
+                speed_stats[ix]++;
+                speed_stats[ix+1]+=n;
+                speed_stats[ix+2]+=(uint32_t)(h717_c_host_cycle_count()-ct);
+            }
+#endif
+#ifdef H717_CFG_METRICS
+            cfg_stats[0]++;
+            cfg_stats[1]+=n;
+            cfg_stats[2+(n==0)]+=(uint32_t)(h717_c_host_cycle_count()-ct);
+            cfg_stats[4]+=n==0;
+#endif
+            if (n) {
+#ifdef H717_NR_PROFILE
+                nr_record(trace,2,n,0,0);
+#endif
+                budget-=n;
+                continue;
+            }
+#ifdef SPEED_TRACE
+            }
+#endif
+        }
+#endif
         bool in_it = (regs->itstate & 15) != 0;
         uint32_t opcode = 0;
         bool execute = true;
@@ -4315,6 +4843,12 @@ int h717_step(H717Machine *m, uint32_t budget)
         AotSample register_block = aot_sample(m, profile_aot && execute);
         bool native_sample = execute && !m->quiet_metrics && !(m->native_thumb_metrics[0] & 255);
         uint32_t native_start = native_sample ? h717_c_host_cycle_count() : 0;
+#ifdef SPEED_TRACE
+        uint32_t dispatch_cc=h717_c_host_cycle_count();
+#endif
+#ifdef H717_NR_PROFILE
+        uint32_t nr_window=trace.start?h717_c_host_cycle_count():0, nr_bus=0;
+#endif
         if (!execute) {
             state.pc += opcode >= 0xe800 ? 4 : 2;
             state.steps = state.cycles = 1;
@@ -4324,12 +4858,25 @@ int h717_step(H717Machine *m, uint32_t budget)
                 h717_c_run_register_window(&state, m->pram, PRAM_SIZE, slice, limit);
                 m->hook_steps += state.steps;
             }
-            if (!state.steps)
-                h717_c_run_window(&state, m->pram, PRAM_SIZE, 0, m->sram, SRAM_SIZE, slice, limit);
+            if (!state.steps) {
+                uint32_t pc = state.pc;
+                bool hot = m->pram_window && m->pram_window_generation == m->pram_generation &&
+                    (pc - H717_PRAM_WINDOW_FIRST < H717_PRAM_WINDOW_SIZE ||
+                     pc - H717_PRAM_WINDOW_SECOND < H717_PRAM_WINDOW_SIZE);
+                /* Chaining changes scheduler boundaries for cycle-addressed replay. */
+                const bool timed = m->te_deadline != UINT64_MAX;
+                if (hot || timed) {
+                    h717_c_run_pram_window(&state, m->pram, hot ? m->pram_window : NULL,
+                                           m->sram, SRAM_SIZE, slice, limit, !timed);
+                    m->pram_window_dispatches += hot && state.steps != 0;
+                } else {
+                    h717_c_run_window(&state, m->pram, PRAM_SIZE, 0, m->sram, SRAM_SIZE, slice, limit);
+                }
+            }
         } else if (boot_rom_address(regs->pc)) {
             size_t offset = regs->pc - boot_rom_base;
             uint32_t segment = 0, source = 0;
-            size_t size = sizeof default_boot_rom;
+            size_t size = BOOT_ROM_SIZE;
             if (m->boot_rom_hidden) {
                 if (offset < 0x8000) {
                     size = 0x8000;
@@ -4339,12 +4886,33 @@ int h717_step(H717Machine *m, uint32_t budget)
                     size = 0x4000;
                 }
             }
-            const uint8_t *rom = m->boot_image ? m->boot_image : default_boot_rom;
+            const uint8_t *rom = m->boot_image;
+            if (!rom) {
+                /* Apply the hidden segment alias before choosing a chunk.
+                 * The tail is entirely 16-bit zero opcodes. */
+                size_t chunk = (offset - segment) & ~(size_t)(BOOT_CHUNK - 1);
+                source = (source || chunk) ? BOOT_CHUNK : 0;
+                segment += chunk;
+                size = BOOT_CHUNK;
+                rom = boot_stub;
+            }
             h717_c_run_window(&state, rom + source, size, boot_rom_base + segment,
                            m->sram, SRAM_SIZE, slice, limit);
         } else {
             run_xip(m, &state, slice, limit);
         }
+#ifdef SPEED_TRACE
+        uint32_t window_cc=(uint32_t)(h717_c_host_cycle_count()-dispatch_cc);
+        speed_stats[3]+=window_cc;
+#ifdef H717_BLOCK_TRIAL
+        unsigned k=regs->pc<PRAM_SIZE ? 4 : (regs->pc>>20)==0x100 ? 6 : 8;
+        ++block_data[k]; block_data[k+1]+=window_cc;
+#endif
+        ++speed_stats[2];
+#endif
+#if H717_BLOCK_LINK
+        const bool plain = state.steps && !in_it && !m->dma.irq;
+#endif
         if (register_block.sampled) {
             uint32_t elapsed = h717_c_host_cycle_count() - register_block.start;
             aot_record(state.steps ? 5 : 4, elapsed);
@@ -4364,6 +4932,9 @@ int h717_step(H717Machine *m, uint32_t budget)
             (void)native_start;
 #endif
         }
+#ifdef H717_NR_PROFILE
+        if(trace.start) nr_window=h717_c_host_cycle_count()-nr_window;
+#endif
         bench_loop_mark(&loop, 6);
         PlayScope interpreter = play_scope();
         if (!state.steps && !m->stats.error) {
@@ -4373,7 +4944,20 @@ int h717_step(H717Machine *m, uint32_t budget)
             cost_begin(m);
             bool sample = !m->quiet_metrics && !(m->interpreter_metrics[0]++ & 255);
             uint32_t start = sample ? h717_c_host_cycle_count() : 0;
+#ifdef H717_CFG_METRICS
+            uint32_t ft=h717_c_host_cycle_count();
+#endif
+#ifdef H717_NR_PROFILE
+            if(trace.start) nr_bus=h717_c_host_cycle_count();
+#endif
             step_memory(m, &bus, &state);
+#ifdef H717_NR_PROFILE
+            if(trace.start) nr_bus=h717_c_host_cycle_count()-nr_bus;
+#endif
+#ifdef H717_CFG_METRICS
+            cfg_stats[5]++;
+            cfg_stats[6]+=(uint32_t)(h717_c_host_cycle_count()-ft);
+#endif
             aot_fallback(m, aot_pc_before, aot_interpreter);
             if (aot_interpreter.sampled && aot_pc_before >= 0x612c && aot_pc_before < 0x68a4)
                 aot_record(8, h717_c_host_cycle_count() - aot_interpreter.start);
@@ -4403,10 +4987,52 @@ int h717_step(H717Machine *m, uint32_t budget)
         if (regs->mode == 0 && (regs->control & 2)) regs->psp = state.sp;
         else regs->msp = state.sp;
         m->stats.instructions += state.steps;
+#if H717_NEXT_DISPATCH
+        /* Exact no-event case of h717_c_finish_dma_cycles. An MMIO
+         * access may have raised DMA during this instruction. */
+        if (NEXT_ON(4) && !m->dma.irq && !m->cost_sample &&
+            m->pending_cycles+state.cycles<256) {
+            m->stats.cycles+=state.cycles;
+            m->pending_cycles+=state.cycles;
+#ifdef H717_NEXT_TRIAL
+            ++next_stats[6];
+#endif
+        } else
+#endif
         finish_machine_cycles(m, state.cycles);
         cost_end(m);
         bench_loop_mark(&loop, 8);
+#ifdef H717_NR_PROFILE
+        nr_record(trace,nr_bus?4:3,state.steps,nr_window,nr_bus);
+#endif
         budget -= state.steps;
+#if H717_BLOCK_LINK
+        /* A window touched only registers and SRAM. No peripheral tick
+         * if pending is nonzero. A bus fallback (including self-modifying
+         * PRAM), exceptions and any event must enter via the scheduler.
+         * Re-fetch live code on every edge. Leave the countdown and the
+         * entire XIP address space to the normal entry (TE polling). */
+        if (link && plain && budget>1 && m->pending_cycles && !m->irq_ready &&
+            !m->dial_count && !m->wake_requested && !m->reset_requested &&
+            !m->flash_error && m->uart.host_tx.count<=UART_LINE &&
+            state.pc && state.pc<PRAM_SIZE && !(state.pc&1) &&
+            /* Keep the entire 2-bit renderer range on normal entry.
+             * The renderer is enabled from power-on on Glacier. */
+            state.pc-0x648cu>0x274u &&
+            m->pram[state.pc]!=0x40 && m->stats.cycles<m->te_deadline &&
+            (!m->te_enabled || m->te_generation==m->pram_generation)) {
+#ifdef H717_BLOCK_TRIAL
+            ++block_data[0];
+#endif
+#ifdef H717_LINK_TEST
+            ++test_live_links;
+#endif
+#ifdef H717_NR_PROFILE
+            trace=(NrSample){0};
+#endif
+            goto dispatch_next;
+        }
+#endif
         if (m->flash_error || m->uart.host_tx.count > UART_LINE) {
             m->stats.error = 3;
             break;

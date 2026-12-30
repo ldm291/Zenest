@@ -23,6 +23,9 @@ static bool sm_wall_clock = true;
 extern void *sm_alloc(size_t n);
 #define SM_ALLOC(n) sm_alloc(n)
 #include "smart_flash.h"
+#if SS_TEST
+static unsigned ss_mode;
+#endif
 #include "smart_lib.h"
 /* RAM below the I/O block is handled inline (no call): the interpreter's memory accesses are mostly there */
 #define UNSP_RD(c, a) (((a) < RAM_FAST_N) ? RAM_FAST_RD(a) : (((a) >= 0x9000u) ? fl_rd((a) - 0x9000u) : rd((c), (a))))      /* RAM and the flash image (code and tables) are read inline; only the I/O blocks call */

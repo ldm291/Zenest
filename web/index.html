@@ -12,12 +12,9 @@
 <script type="module" src="installer.js"></script>
 <!-- ESP Web Tools (Apache-2.0): flashes the device from the browser over Web Serial. Pinned version. -->
 <script type="module" src="https://unpkg.com/esp-web-tools@10.1.0/dist/web/install-button.js?module"></script>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
 <style>
   :root { --bg: #a8d47c; --mid: #80a862; --ink: #1c2a14; --light: #8eba68; --panel: #c4e4a0;
-          --pixel: "Press Start 2P", ui-monospace, "Courier New", monospace;
+          --pixel: ui-monospace, "Courier New", monospace;
           --text: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.6 var(--text); padding: 28px 16px; overflow-wrap: anywhere; }
@@ -88,7 +85,7 @@
 <body>
 <main>
   <h1>TAMANEST</h1>
-  <p class="sub">Colour Tamagotchi emulator for the Waveshare ESP32-S3-Touch-AMOLED-2.16 and ESP32-S3-LCD-1.54.</p>
+  <p class="sub">Colour Tamagotchi emulator for the Waveshare ESP32-S3-Touch-AMOLED-2.16.</p>
 
   <div class="install">
     <p class="pick">Choose your board:</p>
@@ -97,15 +94,6 @@
         <p class="bname">AMOLED 2.16</p>
         <p class="bdesc">ESP32-S3-Touch-AMOLED-2.16<br>2.16" screen with rounded corners</p>
         <esp-web-install-button manifest="manifest.json?b=20261223211546">
-          <button slot="activate">INSTALL / UPDATE</button>
-          <span slot="unsupported">This browser cannot install firmware. Please use <b>Chrome</b> or <b>Edge</b> on a computer, or <b>Chrome</b> on an Android phone or tablet.</span>
-          <span slot="not-allowed">Installing needs a secure page (https).</span>
-        </esp-web-install-button>
-      </div>
-      <div class="board">
-        <p class="bname">LCD 1.54</p>
-        <p class="bdesc">ESP32-S3-LCD-1.54<br>small square 1.54" screen</p>
-        <esp-web-install-button manifest="lcd154/manifest.json?b=20261223211546">
           <button slot="activate">INSTALL / UPDATE</button>
           <span slot="unsupported">This browser cannot install firmware. Please use <b>Chrome</b> or <b>Edge</b> on a computer, or <b>Chrome</b> on an Android phone or tablet.</span>
           <span slot="not-allowed">Installing needs a secure page (https).</span>

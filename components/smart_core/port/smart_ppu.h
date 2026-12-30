@@ -195,6 +195,10 @@ static void ppu_render(uint8_t *rgb, int W, int H)
     }
 }
 
+#if SMART_SPRITES
+#include "smart_sprites.inc"
+#endif
+
 /* render only the LCD window (x0.., y0.., w x h) straight to RGB565: the Smart's panel shows 128 x 128 pixels of the 320 x 240 PPU canvas */
 static void ppu_render_win(uint16_t *out, int x0, int y0, int w, int h)
 {
@@ -204,12 +208,27 @@ static void ppu_render_win(uint16_t *out, int x0, int y0, int w, int h)
     uint16_t sc[4][2] = { { VR(0x7010), VR(0x7011) }, { VR(0x7016), VR(0x7017) }, { VR(0x7000), VR(0x7001) }, { VR(0x7008), VR(0x7009) } };
     uint16_t rg[4][4] = { { VR(0x7012), VR(0x7013), VR(0x7014), VR(0x7015) }, { VR(0x7018), VR(0x7019), VR(0x701a), VR(0x701b) }, { VR(0x7004), VR(0x7005), VR(0x7006), VR(0x7007) }, { VR(0x700c), VR(0x700d), VR(0x700e), VR(0x700f) } };
     uint16_t gl[4] = { VR(0x7020), VR(0x7021), VR(0x7023), VR(0x7024) }, gm[4] = { VR(0x702b), VR(0x702c), VR(0x702e), VR(0x702f) };
+#if SMART_SPRITES
+    SmartSpriteIndex idx;
+#if SS_TEST
+    if (ss_mode&2)
+#endif
+        ppu_index_sprites(&idx,y0);
+#endif
     for (int row = 0; row < h; row++) {
         uint32_t line = (uint32_t)(y0 + row);
         for (int x = 0; x < 640; x++) ppu_linebuf[x] = 0;
         for (int p = 0; p < 4; p++) {
             for (int t = 0; t < 4; t++) ppu_draw_page(palbank, line, p, gm[t], gl[t], sc[t], rg[t], (uint32_t)t);
+#if SMART_SPRITES
+#if SS_TEST
+            if (!(ss_mode&2)) ppu_draw_sprites(palbank, 0, line, p, spritegfx);
+            else
+#endif
+            ppu_indexed_line(&idx,row,palbank,line,p,spritegfx);
+#else
             ppu_draw_sprites(palbank, 0, line, p, spritegfx);
+#endif
         }
         for (int x = 0; x < w; x++) {
             uint16_t px = ppu_linebuf[x0 + x]; if (px & 0x8000) px = 0;

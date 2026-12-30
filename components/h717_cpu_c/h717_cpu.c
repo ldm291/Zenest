@@ -11,6 +11,25 @@ static uint32_t nz(uint32_t value)
     return (value & UINT32_C(0x80000000)) | ((uint32_t)(value == 0) << 30);
 }
 
+/* 0 = original, 1 = common arithmetic, 2 = Pix threaded subset.
+ * The optional wide compare is independent so it can be measured alone. */
+#ifndef H717_THUMB_MODE
+#define H717_THUMB_MODE 0
+#endif
+#ifndef H717_FAST_CMP
+#define H717_FAST_CMP 0
+#endif
+#if H717_THUMB_MODE || H717_FAST_CMP || defined(H717_THUMB_BENCH)
+#include "../thumb_shared/alu.h"
+static inline uint32_t h717_add_c(uint32_t a, uint32_t b, uint32_t cin, uint32_t *flags)
+{
+    ThumbSum sum = thumb_add_c(a, b, cin);
+    *flags = (*flags & UINT32_C(0x0fffffff)) | nz(sum.value) |
+             (sum.carry << 29) | (sum.overflow << 28);
+    return sum.value;
+}
+#endif
+
 static uint32_t alu_register(uint32_t word, uint32_t *r, uint32_t flags)
 {
     unsigned op = (word >> 6) & 15, rd = word & 7;
@@ -65,6 +84,14 @@ static int sram_transfer(uint32_t *reg, uint8_t *ram, size_t length, uint32_t ad
     uint32_t offset = address - UINT32_C(0x18000000);
     if (offset >= length || length - offset < size)
         return 0;
+    /* Guest and supported hosts are little endian. memcpy avoids aliasing. */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (size == 4 && !(offset & 3)) {
+        if (load) __builtin_memcpy(reg, ram + offset, 4);
+        else __builtin_memcpy(ram + offset, reg, 4);
+        return 1;
+    }
+#endif
     if (load) {
         uint32_t value = 0;
         for (unsigned i = 0; i < size; ++i)
@@ -320,304 +347,56 @@ static uint32_t thumb_high_read(const uint32_t *r, unsigned reg,
  * entries remain dispatcher boundaries. */
 static inline bool chain_region(uint32_t pc)
 {
-    return (pc >= 0x2900 && pc < 0x3e00) ||
+    return (pc >= 0x25d0 && pc < 0x3e00) ||
            (pc >= 0x5000 && pc < 0x59c4) ||
+           (pc >= 0x701c && pc < 0x7800) ||
            (pc >= 0xaa00 && pc < 0xab00);
 }
 
-#if defined(H717_RUN_CODE_IRAM) && defined(__XTENSA__)
-__attribute__((noinline, section(".iram1.h717_run_code")))
+#if H717_V2_BUS || defined(H717_V2_TRIAL)
+#include "ram_v2.inc"
 #endif
-static void run_code(h717_c_state *s, const uint8_t *code, size_t code_size,
-                     uint32_t code_base, uint8_t *ram, size_t ram_size,
-                     uint32_t max_steps, uint32_t max_cycles, bool defer_renderer, bool register_only)
+#if H717_V2_EXEC || defined(H717_V2_TRIAL)
+/* Keep uncommon wide operations out of the hot loop. No state lives in
+ * this helper between calls. A zero return has the same meaning as CX. */
+static __attribute__((noinline)) unsigned wide_v2(uint32_t a, uint32_t b, uint32_t *r,
+    uint8_t *ram, size_t size, uint32_t budget, uint32_t flags, uint32_t *sp)
 {
-    uint32_t pc = s->pc, flags = s->xpsr, sp = s->sp, lr = s->lr;
-    uint32_t steps = 0, cycles = 0;
-#ifdef H717_CONTROL_CHAIN
-    bool chain = code_base == 0 && code_size == 65536 && !defer_renderer && !register_only;
-#else
-    const bool chain = false;
-#endif
-    while (steps < max_steps && cycles < max_cycles) {
-        uint32_t index = pc - code_base;
-        if (!pc || (pc & 1) || pc < code_base || index >= code_size || code_size - index < 2 ||
-            (defer_renderer && pc >= 0x59c4 && pc < 0x701c))
-            break;
-        uint32_t word = code[index] | ((uint32_t)code[index + 1] << 8);
-        if (register_only && word > 0x43ff) break;
-        uint32_t cost = 1;
-        unsigned width = 2;
-        if (word >= 0xe800) {
-            if (code_size - index < 4) break;
-            uint32_t second = code[index + 2] | ((uint32_t)code[index + 3] << 8);
-            unsigned branch = second & 0xd000;
-            if ((word & 0xf800) == 0xf000 && (branch == 0xd000 || branch == 0x9000)) {
-                if (max_cycles - cycles < 3) break;
-                uint32_t sign = (word >> 10) & 1;
-                uint32_t i1 = 1 ^ ((second >> 13) & 1) ^ sign;
-                uint32_t i2 = 1 ^ ((second >> 11) & 1) ^ sign;
-                uint32_t offset = (sign << 24) | (i1 << 23) | (i2 << 22) |
-                                  ((word & 0x3ff) << 12) | ((second & 0x7ff) << 1);
-                if (sign) offset |= UINT32_C(0xfe000000);
-                if (branch == 0xd000) lr = (pc + 4) | 1;
-                s->last_pc = pc;
-                pc = pc + 4 + offset;
-                cycles += 3;
-                ++steps;
-                if (chain && chain_region(s->last_pc) && chain_region(pc)) continue;
-                break;
-            }
-            cost = thumb32(word, second, s->r, ram, ram_size, max_cycles - cycles, flags, &sp);
-            if (!cost) break;
-            width = 4;
-        } else if ((word & 0xe000) == 0x2000) {
-            unsigned op = (word >> 11) & 3, rd = (word >> 8) & 7;
-            uint32_t a = s->r[rd], b = word & 255, result = b;
-            if (op == 0) {
-                flags &= UINT32_C(0x3fffffff);
-            } else {
-                result = op == 2 ? a + b : a - b;
-                uint32_t carry = op == 2 ? result < a : a >= b;
-                uint32_t overflow = (a ^ result) & (op == 2 ? ~(a ^ b) : a ^ b);
-                flags = (flags & UINT32_C(0x0fffffff)) | (carry << 29) |
-                        ((overflow >> 31) << 28);
-            }
-            if (op != 1)
-                s->r[rd] = result;
-            flags |= nz(result);
-        } else if (word < 0x1800) {
-            unsigned op = word >> 11, shift = (word >> 6) & 31;
-            uint32_t value = s->r[(word >> 3) & 7], result = value;
-            uint32_t carry = (flags >> 29) & 1;
-            if (op == 0 && shift) {
-                carry = (value >> (32 - shift)) & 1;
-                result = value << shift;
-            } else if (op != 0) {
-                unsigned count = shift ? shift : 32;
-                carry = (value >> (count - 1)) & 1;
-                uint32_t fill = op == 2 && (value >> 31) ? UINT32_MAX : 0;
-                result = count == 32 ? fill : (value >> count) | (fill << (32 - count));
-            }
-            s->r[word & 7] = result;
-            flags = (flags & UINT32_C(0x1fffffff)) | (carry << 29) | nz(result);
-        } else if (word < 0x2000) {
-            uint32_t a = s->r[(word >> 3) & 7];
-            unsigned operand = (word >> 6) & 7;
-            uint32_t b = (word & 0x0400) ? operand : s->r[operand];
-            unsigned sub = word & 0x0200;
-            uint32_t result = sub ? a - b : a + b;
-            uint32_t carry = sub ? a >= b : result < a;
-            uint32_t overflow = (a ^ result) & (sub ? a ^ b : ~(a ^ b));
-            s->r[word & 7] = result;
-            flags = (flags & UINT32_C(0x0fffffff)) | nz(result) |
-                    (carry << 29) | ((overflow >> 31) << 28);
-        } else if ((word & 0xfc00) == 0x4000) {
-            flags = alu_register(word, s->r, flags);
-        } else if (chain && chain_region(pc) && (word & 0xf500) == 0xb100) {
-            bool nonzero = s->r[word & 7] != 0;
-            if (nonzero == ((word & 0x0800) != 0)) {
-                if (max_cycles - cycles < 2) break;
-                s->last_pc = pc;
-                pc += 4 + ((word & 0x0200) >> 3) + ((word & 0x00f8) >> 2);
-                cycles += 2;
-                ++steps;
-                if (chain_region(pc)) continue;
-                break;
-            }
-        } else if ((word & 0xff00) == 0xb200) {
-            unsigned op = (word >> 6) & 3;
-            uint32_t mask = op & 1 ? 255 : 65535;
-            uint32_t result = s->r[(word >> 3) & 7] & mask;
-            uint32_t sign = (mask + 1) >> 1;
-            s->r[word & 7] = op < 2 ? (result ^ sign) - sign : result;
-        } else if ((word & 0xff00) == 0xba00) {
-            unsigned op = (word >> 6) & 3;
-            if (op == 2) break;
-            uint32_t value = s->r[(word >> 3) & 7];
-            uint32_t swapped = ((value & UINT32_C(0x00ff00ff)) << 8) |
-                               ((value & UINT32_C(0xff00ff00)) >> 8);
-            if (op == 0) swapped = (swapped >> 16) | (swapped << 16);
-            if (op == 3) swapped = ((swapped & 65535) ^ 32768) - 32768;
-            s->r[word & 7] = swapped;
-        } else if ((word & 0xff00) == 0xb000) {
-            uint32_t amount = (word & 127) * 4;
-            sp = (word & 128) ? sp - amount : sp + amount;
-        } else if ((word & 0xf000) == 0xa000) {
-            uint32_t base = (word & 0x0800) ? sp : (pc + 4) & ~UINT32_C(3);
-            s->r[(word >> 8) & 7] = base + (word & 255) * 4;
-        } else if ((word & 0xfc00) == 0x4400) {
-            unsigned op = (word >> 8) & 3;
-            unsigned rd = (word & 7) | ((word >> 4) & 8);
-            unsigned rm = (word >> 3) & 15;
-            uint32_t source = thumb_high_read(s->r, rm, pc, sp, lr);
-            if (op == 3) {
-                if (max_cycles - cycles < 2) break;
-                if (word & 0x80) lr = (pc + 2) | 1;
-                s->last_pc = pc;
-                pc = source & ~UINT32_C(1);
-                cycles += 2;
-                ++steps;
-                if (chain && rm == 14 && !(word & 0x80) && (source & 1) &&
-                    chain_region(s->last_pc) && chain_region(pc)) continue;
-                break;
-            }
-            uint32_t dest = thumb_high_read(s->r, rd, pc, sp, lr);
-            if (op == 1) {
-                uint32_t result = dest - source;
-                uint32_t overflow = ((dest ^ source) & (dest ^ result)) >> 31;
-                flags = (flags & UINT32_C(0x0fffffff)) | nz(result) |
-                        ((uint32_t)(dest >= source) << 29) | (overflow << 28);
-            } else {
-                uint32_t result = op == 0 ? dest + source : source;
-                if (rd < 13) s->r[rd] = result;
-                else if (rd == 13) sp = result;
-                else if (rd == 14) lr = result;
-                else {
-                    s->last_pc = pc;
-                    pc = result & ~UINT32_C(1);
-                    ++cycles;
-                    ++steps;
-                    break;
-                }
-            }
-        } else if (word >= 0x5000 && word < 0xa000) {
-            if (max_cycles - cycles < 2)
-                break;
-            unsigned rd = word & 7, rn = (word >> 3) & 7;
-            uint32_t base = s->r[rn];
-            unsigned size;
-            uint32_t offset;
-            int load, sign_extend = 0;
-            if (word < 0x6000) {
-                static const uint8_t sizes[] = {4, 2, 1, 1, 4, 2, 1, 2};
-                unsigned op = (word >> 9) & 7;
-                size = sizes[op];
-                load = op >= 3;
-                sign_extend = op == 3 || op == 7;
-                offset = s->r[(word >> 6) & 7];
-            } else if (word >= 0x9000) {
-                rd = (word >> 8) & 7;
-                base = sp;
-                size = 4;
-                load = (word & 0x0800) != 0;
-                offset = (word & 255) * 4;
-            } else {
-                size = word < 0x7000 ? 4 : word < 0x8000 ? 1 : 2;
-                load = (word & 0x0800) != 0;
-                offset = ((word >> 6) & 31) * size;
-            }
-            if (!sram_transfer(&s->r[rd], ram, ram_size, base + offset,
-                               size, load, sign_extend))
-                break;
-            cost = 2;
-        } else if ((word & 0xfe00) == 0xb400 || (word & 0xfe00) == 0xbc00) {
-            if (max_cycles - cycles < 2) break;
-            unsigned list = word & 255, extra = (word >> 8) & 1;
-            unsigned count = count_low_registers(list) + extra;
-            int load = (word & 0x0800) != 0;
-            if (!load && sp < 4 * count) break;
-            uint32_t address = load ? sp : sp - 4 * count;
-            if (!sram_words_fit(ram_size, address, count)) break;
-            if (load) {
-                for (unsigned i = 0; i < 8; ++i) {
-                    if (!(list & (1u << i))) continue;
-                    sram_transfer(&s->r[i], ram, ram_size, address, 4, 1, 0);
-                    address += 4;
-                }
-                if (extra) {
-                    uint32_t target = 0;
-                    sram_transfer(&target, ram, ram_size, address, 4, 1, 0);
-                    sp = address + 4;
-                    s->last_pc = pc;
-                    pc = target & ~UINT32_C(1);
-                    cycles += 2;
-                    ++steps;
-                    if (chain && (target & 1) && chain_region(s->last_pc) && chain_region(pc)) continue;
-                    break;
-                }
-                sp = address;
-            } else {
-                uint32_t cursor = sp;
-                if (extra) {
-                    cursor -= 4;
-                    sram_transfer(&lr, ram, ram_size, cursor, 4, 0, 0);
-                }
-                for (unsigned i = 8; i != 0; --i) {
-                    if (!(list & (1u << (i - 1)))) continue;
-                    cursor -= 4;
-                    sram_transfer(&s->r[i - 1], ram, ram_size, cursor, 4, 0, 0);
-                }
-                sp = cursor;
-            }
-            cost = 2;
-        } else if ((word & 0xf000) == 0xc000) {
-            if (max_cycles - cycles < 2) break;
-            unsigned list = word & 255, rn = (word >> 8) & 7;
-            int load = (word & 0x0800) != 0;
-            uint32_t address = s->r[rn];
-            if (!sram_words_fit(ram_size, address, count_low_registers(list))) break;
-            for (unsigned i = 0; i < 8; ++i) {
-                if (!(list & (1u << i))) continue;
-                sram_transfer(&s->r[i], ram, ram_size, address, 4, load, 0);
-                address += 4;
-            }
-            if (!load || !(list & (1u << rn))) s->r[rn] = address;
-            cost = 2;
-        } else if ((word & 0xf000) == 0xd000 && ((word >> 8) & 15) < 14) {
-            if (h717_c_eval_condition((word >> 8) & 15, flags)) {
-                if (max_cycles - cycles < 2) break;
-                uint32_t immediate = word & 255;
-                uint32_t offset = ((immediate ^ 128u) - 128u) * 2;
-                s->last_pc = pc;
-                pc = pc + 4 + offset;
-                cycles += 2;
-                ++steps;
-                if (chain && chain_region(s->last_pc) && chain_region(pc)) continue;
-                break;
-            }
-        } else if ((word & 0xf800) == 0xe000) {
-            if (max_cycles - cycles < 2) break;
-            uint32_t immediate = word & 0x7ff;
-            uint32_t offset = ((immediate ^ 0x400u) - 0x400u) * 2;
-            s->last_pc = pc;
-            pc = pc + 4 + offset;
-            cycles += 2;
-            ++steps;
-            if (chain && chain_region(s->last_pc) && chain_region(pc)) continue;
-            break;
-        } else if ((word & 0xff0f) != 0xbf00) {
-            break;
-        }
-        ++steps;
-        pc += width;
-        s->last_pc = pc - width;
-        cycles += cost;
-    }
-    s->pc = pc;
-    s->sp = sp;
-    s->lr = lr;
-    s->xpsr = flags;
-    s->steps = steps;
-    s->cycles = cycles;
+    return thumb32(a,b,r,ram,size,budget,flags,sp);
 }
+#endif
+#ifdef H717_V2_TRIAL
+#include "trial_v2.inc"
+#elif defined(H717_THUMB_BENCH)
+#include "thumb_variants.inc"
+#else
+#define H717_WINDOW run_code
+#include "thumb_window.inc"
+#undef H717_WINDOW
+#endif
 
 void h717_c_run(h717_c_state *s, const uint8_t *code, size_t code_size,
                 uint8_t *ram, size_t ram_size, uint32_t max_steps, uint32_t max_cycles)
 {
-    run_code(s, code, code_size, 0, ram, ram_size, max_steps, max_cycles, true, false);
+    run_code(s, code, code_size, 0, ram, ram_size, max_steps, max_cycles, true, false, NULL, true);
 }
 
 void h717_c_run_window(h717_c_state *s, const uint8_t *code, size_t size, uint32_t base,
                     uint8_t *ram, size_t ram_size, uint32_t steps, uint32_t cycles)
 {
-    run_code(s, code, size, base, ram, ram_size, steps, cycles, false, false);
+    run_code(s, code, size, base, ram, ram_size, steps, cycles, false, false, NULL, base == 0);
+}
+
+void h717_c_run_pram_window(h717_c_state *s, const uint8_t *pram, const uint8_t *window,
+                           uint8_t *ram, size_t ram_size, uint32_t steps, uint32_t cycles, bool allow_chain)
+{
+    run_code(s, pram, 65536, 0, ram, ram_size, steps, cycles, false, false, window, allow_chain);
 }
 
 void h717_c_run_register_window(h717_c_state *state, const uint8_t *code, size_t size,
                                uint32_t steps, uint32_t cycles)
 {
-    run_code(state, code, size, 0, NULL, 0, steps, cycles, false, true);
+    run_code(state, code, size, 0, NULL, 0, steps, cycles, false, true, NULL, true);
 }
 
 void h717_c_run_xip_page(h717_c_state *s, const uint8_t page[4096],
@@ -628,11 +407,30 @@ void h717_c_run_xip_page(h717_c_state *s, const uint8_t page[4096],
     s->cycles = 0;
     if (s->pc < UINT32_C(0x10000000) || s->pc >= UINT32_C(0x100fffff)) return;
     size_t within = flash_offset % 4096;
-    size_t window_left = UINT32_C(0x100fffff) - s->pc;
+    /* ICACHE_END is inclusive. A valid last halfword must remain visible. */
+    size_t window_left = UINT32_C(0x10100000) - s->pc;
     size_t length = 4096 - within;
     if (length > window_left) length = window_left;
-    run_code(s, page + within, length, s->pc, ram, ram_size, max_steps, max_cycles, false, false);
+    run_code(s, page + within, length, s->pc, ram, ram_size, max_steps, max_cycles, false, false, NULL, false);
 }
+
+#if H717_V3
+void h717_c_run_xip_chain(h717_c_state *s, const uint8_t page[4096],
+                         size_t flash_offset, uint8_t *ram, size_t ram_size,
+                         uint32_t max_steps, uint32_t max_cycles)
+{
+    s->steps = s->cycles = 0;
+    uint32_t pc = s->pc;
+    if (pc < 0x10000000u || pc >= 0x100fffffu) return;
+    /* Clip both ends. The flash mapping may start partway into a page. */
+    size_t pos = flash_offset % 4096;
+    size_t back = pos < pc - 0x10000000u ? pos : pc - 0x10000000u;
+    size_t ahead = 4096 - pos;
+    if (ahead > 0x10100000u - pc) ahead = 0x10100000u - pc;
+    run_code(s, page + (pos - back), back + ahead, pc - back, ram, ram_size,
+             max_steps, max_cycles, false, false, NULL, true);
+}
+#endif
 
 /* Same counter transition as Capybara NVIC. Exception stacking stays with CPU. */
 uint32_t h717_c_systick(uint32_t *csr, uint32_t *cvr, uint32_t rvr, uint32_t cycles)

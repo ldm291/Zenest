@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Hand translation of Glacier's two-index path. Single-owner benchmark. */
+#ifdef H717_REGION_AB
 static bool region_on;
 static unsigned probes, accepts, translated;
 void h717_region_start(bool on) { region_on=on; probes=accepts=translated=0; }
 void h717_region_counts(unsigned *v) { v[0]=probes;v[1]=accepts;v[2]=translated; }
+
+#endif
 
 static __attribute__((noinline)) unsigned region2(H717Machine *m,unsigned budget)
 {
@@ -13,7 +16,9 @@ static __attribute__((noinline)) unsigned region2(H717Machine *m,unsigned budget
     bool prefix=store||g->pc==0x648e;
     unsigned cost=prefix?27:17, steps=prefix?23:13;
     if(store){cost+=2; ++steps;}
+#ifdef H717_REGION_AB
     ++probes;
+#endif
     if (budget<steps || !can_run_2bit(m,cost) || r[10]>3 ||
         (prefix && (r[11]<3 || r[11]>INT32_MAX)) ||
         m->stats.cycles>=m->te_deadline || m->te_deadline-m->stats.cycles<cost ||
@@ -48,10 +53,12 @@ static __attribute__((noinline)) unsigned region2(H717Machine *m,unsigned budget
     m->bus_pc=0x64d4;
     m->stats.instructions+=steps;
     finish_machine_cycles(m,cost);
+#ifdef H717_REGION_AB
     ++accepts; translated+=steps;
+#endif
     return steps;
 }
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) && defined(H717_REGION_AB)
 /* Checkpoint-only placement, before the first step. Never evict DMA buffers. */
 int h717_region_place(H717Machine *m,bool promote)
 {

@@ -30,6 +30,9 @@ typedef struct {
  */
 esp_err_t bsp_touch_new(const bsp_display_cfg_t *cfg, esp_lcd_touch_handle_t *ret_touch);
 
+/* Direct sampling when the LVGL input device is disabled. */
+bool bsp_tamanest_touch_sample(int *x, int *y);
+
 #ifdef __cplusplus
 }
 #endif
