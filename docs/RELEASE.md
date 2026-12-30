@@ -39,17 +39,16 @@
   binary name in `web/make_release.sh` to match.
 - Flash layout: two 3 MB app slots since 1.4.0 (were 2 MB). Devices still on the 2 MB layout need one USB reinstall from the website (no erase needed: settings and saves are kept; the ROM store refills itself). Online updates cannot change the layout; the firmware tells old-layout devices once per version and refuses an update that no longer fits.
 
-## Update signing (since 2026-11-23)
+## Zenest update signing
 
-Devices only install Wi-Fi/SD-card updates signed with the TamaNest key (public half: `main/update_key.h`,
-key id `96b11219`). `web/make_release.sh` signs `web/firmware/tamanest.bin` with `web/sign_update.py` and stops if
-it cannot.
+Devices with the Zenest public key in `main/update_key.h` accept Wi-Fi and SD updates signed with the matching private key.
+To migrate a board from the upstream key, install a Zenest build with the new public key over USB once.
+`web/make_release.sh` signs `web/firmware/tamanest.bin` using `web/sign_update.py`.
 
-- The **private key** is `~/Documents (No Cloud)/TamaNest signing key/tamanest-update-key.pem` on the owner's Mac.
-  It is never committed (`.gitignore` blocks `*.pem`). **Keep a backup** (e.g. in a password manager as a secure
-  note). If it is lost, released devices cannot take new Wi-Fi/SD updates until they are reinstalled once over USB
-  with a build containing a new public key.
-- Check a file: `python web/sign_update.py --check web/firmware/tamanest.bin`.
+- Keep the private key outside the repository with file permissions `0600`. The default location is
+  `~/.config/zenest/ota-signing-key.pem`. Use `ZENEST_SIGN_KEY` to override it and keep an encrypted backup.
+- Check a file against the public key using `python web/sign_update.py --check web/firmware/tamanest.bin`.
+- Online updates write to the inactive OTA slot. An update started from OTA1 writes to OTA0.
 - Keep two-factor authentication on the GitHub account.
 
 ## Test and developer builds (no source edits)

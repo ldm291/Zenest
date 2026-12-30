@@ -2,7 +2,7 @@
 
 Firmware for the Waveshare ESP32-S3 Touch AMOLED 2.16, based on [TamaNest](https://github.com/WavieGotchi/TamaNest).
 
-The source is **Zenest 1.19.1 (Wi-Fi QR)** for the ESP32-S3 Touch AMOLED 2.16. The [USB test image](test-builds/1.19.1/) is an app image for the matching OTA partition layout. The web installer still contains 1.16.2. Wi-Fi and SD installation require a signed image.
+The current build is **Zenest 1.19.1** for the Waveshare ESP32-S3 Touch AMOLED 2.16. If your board already trusts the Zenest signing key, open **Settings → Update → Online**. The same [signed image](web/firmware/tamanest.bin) works for SD updates. A board that still trusts the upstream TamaNest key needs one USB installation of a build with the Zenest public key before it can update over Wi-Fi.
 
 ## File Transfer
 
