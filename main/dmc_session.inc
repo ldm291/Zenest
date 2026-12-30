@@ -168,7 +168,7 @@ static void dc_pet_look(Dmc *d,int64_t now)
     s_pet_face_force=0;
     (void)now;
 }
-static void dc_worker(void *unused)
+static __attribute__((optimize("O2"))) void dc_worker(void *unused)
 {
     (void)unused;
     Dmc *d = dc_guest;
@@ -629,7 +629,7 @@ static void dc_bars(void)
 {
     if(!s_bars_on || dc_zoom==5)return;
     unsigned v=__atomic_load_n(&dc_stats,__ATOMIC_ACQUIRE);
-    if(!s_shell_overlay_record && v==dc_drawn_stats)return;
+    if(!s_shell_overlay_record && !s_border_frame_record && v==dc_drawn_stats)return;
 
     if(!s_shell_overlay_record)dc_drawn_stats=v;
     /* Four native hearts per stat. Restore the underlying shell in all
@@ -646,7 +646,7 @@ static void dc_bars(void)
         const int level=(v>>(4*side))&7;
         for(int y=0;y<128;y++)for(int x=0;x<24;x++){
             int row=(y%32-4),col=x/3;
-            uint16_t c=shell_at(x0+x,y0+y);
+            uint16_t c=0;
             bool ink=v && row>=0 && row<24 && (heart[row/3]&(128u>>col));
             if(dc_heart_rom){                    /* the cartridge's own hearts */
                 ink=false;
@@ -662,7 +662,8 @@ static void dc_bars(void)
                 if(row<6 && col==2)c=0xffff;
                 if(row>=12)c=(uint16_t)((c&0xf7de)>>1);
             }
-            if(c || s_bezel_col)c=dc_shell_px(c,x0+x,y0+y);
+            if (!ink) c = border_background(x0 + x, y0 + y);
+            else c = dc_shell_px(c, x0 + x, y0 + y);
             s_strip[y*24+x]=__builtin_bswap16(c);
         }
         blit_sync(x0,y0,x0+24,y0+128,s_strip);
@@ -762,7 +763,7 @@ static void dc_border(void)
 _Static_assert(sizeof(DcDamage)<=STRIP_BYTES,"DMC band plan");
 /* Snapshot dirty bands under s_ready_mtx. Keep the unfiltered source for
  * screenshots and menu previews. Window merging happens after unlocking. */
-static bool dc_snapshot(DcDamage *damage,unsigned rows,bool full)
+static __attribute__((optimize("O2"))) bool dc_snapshot(DcDamage *damage,unsigned rows,bool full)
 {
     bool changed=false;
     for(int y=0;y<DMC_HEIGHT;y++){
@@ -917,7 +918,7 @@ static void dc_shell_preview(void)
 }
 static int64_t dc_wake_until;          /* (owner 2026-12-22) the quick menu closed on a dark toy: a short A wakes it */
 static bool dc_wake_lit;               /* (2026-12-26) the shell was lit for a key press before the toy lit its screen */
-static void dc_present(bool *force)
+static __attribute__((optimize("O2"))) void dc_present(bool *force)
 {
     xSemaphoreTake(s_ready_mtx,portMAX_DELAY);
     if(!dc_picture){xSemaphoreGive(s_ready_mtx);return;}
@@ -1083,6 +1084,7 @@ static void dc_release_keys(void)
 {
     while (s_keys) { keys_poll(); vTaskDelay(pdMS_TO_TICKS(5)); }
 }
+#include "digi_bank_menu.inc"
 /* Digimon keeps its own Picture editor and save actions under the common Quick Menu layout. */
 static bool dc_menu(Dmc *d, const char *save)
 {
@@ -1100,7 +1102,7 @@ static bool dc_menu(Dmc *d, const char *save)
         list_item(shell, sizeof shell, IC_SHELL " SHELL", ">");   /* (2026-12-28: as the other games; at FULL the shell is hidden) */
         list_item(game, sizeof game, IC_EXTRAS " GAME", ">");
         char gl[24]; list_item(gl, sizeof gl, IC_CHILD " GIF LENGTH", s_gif_sec == 3 ? "3S" : s_gif_sec == 10 ? "10S" : "5S");
-        const char *root[] = {light, volume, game, IC_EXTRAS " OTHERS >"};
+        const char *root[] = {light, volume, game, IC_CDIGI " BANK >", IC_EXTRAS " OTHERS >"};
         const char *items[] = { pic, shell, dc_sb_possible() ? IC_CAMERA " SCREENSHOT" : IC_CAMERA " SCREENSHOT IN 3S",
             dc_sb_possible() ? gl : IC_CAMERA " RECORD GIF",   /* (2026-12-28: as the other games) */
             IC_QUIT " SAVE & QUIT",
@@ -1113,7 +1115,7 @@ static bool dc_menu(Dmc *d, const char *save)
         if (r < 0) {
             if (!in_others) return false;
             in_others = false;
-            sel = 3;
+            sel = 4;
             continue;
         }
         sel = r;
@@ -1121,7 +1123,17 @@ static bool dc_menu(Dmc *d, const char *save)
             if (r == 0) brightness_edit();
             else if (r == 1) sound_edit();
             else if (r == 2) { if (game_menu()) return false; }
-            else { in_others = true; sel = 0; }
+            else if (r == 3) {
+                if (!dmc_bank_supported(d) || dc_radio_busy() || dc_replaying()) {
+                    db_notice("The bank needs a supported cartridge at rest.");
+                    continue;
+                }
+                if (!dc_pause(false)) return false;
+                tone_reset();
+                if (db_menu(d, save)) return true;
+                dc_set(DC_RUN);
+                return false;
+            } else { in_others = true; sel = 0; }
             continue;
         }
         if (r != D_OFF) off_armed = false;
@@ -1156,6 +1168,7 @@ static bool dc_menu(Dmc *d, const char *save)
             if (!dc_pause(false)) return true;          /* (the worker has stopped) */
             save_daily_backup(s_game_file, save);
             if (dmc_save(d, save) == DMC_OK) {
+                db_checkpoint(d);
                 save_label(save, s_game_file);
                 dc_saved(d, s_game_file);
                 if (r == D_OFF) { ESP_LOGI(TAG, "Quick menu SAVE & POWER OFF"); s_power_req = true; }
@@ -1181,7 +1194,9 @@ static void dc_error(DmcResult r, bool pen)
 }
 static void dmc_session(const char *filename)
 {
-    char path[160], save[160];
+    if (!db_recover()) { show_error("BANK RECOVERY", "CHECK SD CARD"); return; }
+    db_known = 0;
+    char path[RF_PATH_MAX], save[160];
     rom_path(path, sizeof path, filename);
     save_path(save, sizeof save, filename, ".sav");
     char grouped[160], pending[176];
@@ -1361,7 +1376,7 @@ static void dmc_session(const char *filename)
                 if (quit_hold) ESP_LOGI(TAG, "[DMC] C tap + hold: save and quit");
                 save_daily_backup(filename, save);
                 if (dmc_save(d, save) != DMC_OK) { report_problem("a Digimon save failed"); show_error("SAVE FAILED", "CHECK SD CARD"); }
-                else { save_label(save, filename); dc_saved(d,filename); }
+                else { db_checkpoint(d); save_label(save, filename); dc_saved(d,filename); }
                 quit = true;
                 pm_hold(s_pm_ui,false);
                 s_vlcd_direct=false;
@@ -1377,7 +1392,7 @@ static void dmc_session(const char *filename)
             } else {
                 save_daily_backup(filename, save);     /* (2026-12-22) first save of the day: the old one becomes a backup */
                 if (dmc_save(d, save) != DMC_OK) ESP_LOGW(TAG, "[DMC] autosave failed, retry in 60 s");
-                else { save_label(save, filename); pet_write(filename); }
+                else { db_checkpoint(d); save_label(save, filename); pet_write(filename); }
             }
             dc_wait_until=0;
             /* (every 60 s; hourly while the toy's screen is off, as the other games) */

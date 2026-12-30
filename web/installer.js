@@ -214,7 +214,7 @@ customElements.whenDefined("ewt-install-dialog").then(() => {
     if (!this._tnEnd) {
       const msg = document.createElement("div");
       msg.slot = "content";
-      msg.innerHTML = "TamaNest is installed. Your device will restart into TamaNest by itself.<br><br>" +
+      msg.innerHTML = "Zenest is installed. Your device will restart automatically.<br><br>" +
                       "You can unplug it now and close this window.";
       const act = document.createElement("div");
       act.slot = "actions";
@@ -255,7 +255,7 @@ customElements.whenDefined("ewt-page-message").then(() => {
       if (!this._tnHelp) {
         this._tnHelp = document.createElement("div");
         this._tnHelp.style.cssText = "margin-top: 12px;";
-        this._tnHelp.innerHTML = 'Need help? Ask on the <a href="https://discord.gg/X9EURyrZmZ" target="_blank" rel="noopener">TamaNest Discord</a>.';
+        this._tnHelp.innerHTML = 'Need help? Ask on the <a href="https://github.com/ldm291/Zenest/issues" target="_blank" rel="noopener">Zenest issue tracker</a>.';
       }
       return [this._tnImg, this._tnText, this._tnHelp];
     }
@@ -286,7 +286,7 @@ customElements.whenDefined("ewt-no-port-picked-dialog").then(() => {
             <code style="display: block; margin: 0.5em 0;">sudo usermod -a -G dialout YourUserName</code>
             then log out and back in.</li>` : ""}
         </ol>
-        <div style="margin-top: 12px;">Still stuck? Ask on the <a href="https://discord.gg/X9EURyrZmZ" target="_blank" rel="noopener">TamaNest Discord</a>.</div>
+        <div style="margin-top: 12px;">Still stuck? Ask on the <a href="https://github.com/ldm291/Zenest/issues" target="_blank" rel="noopener">Zenest issue tracker</a>.</div>
       </div>
       <div slot="actions"></div>`;
     const act = d.querySelector('[slot="actions"]');

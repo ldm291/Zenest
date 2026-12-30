@@ -1,0 +1,339 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Zenest File Manager</title><link rel=icon href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'%3E%3Crect width='16' height='16' rx='3' fill='%23a8d47c'/%3E%3Cpath fill='%231c2a14' d='M6 2h4v1h-4zM5 3h1v1h-1zM10 3h1v1h-1zM4 4h1v1h-1zM6 4h1v1h-1zM11 4h1v1h-1zM4 5h2v1h-2zM11 5h1v1h-1zM3 6h1v1h-1zM5 6h1v1h-1zM12 6h1v1h-1zM3 7h1v1h-1zM12 7h1v1h-1zM3 8h1v1h-1zM12 8h1v1h-1zM2 9h12v1h-12zM2 10h1v1h-1zM4 10h1v1h-1zM6 10h1v1h-1zM9 10h1v1h-1zM11 10h1v1h-1zM13 10h1v1h-1zM3 11h1v1h-1zM5 11h1v1h-1zM7 11h2v1h-2zM10 11h1v1h-1zM12 11h1v1h-1zM4 12h8v1h-8z'/%3E%3C/svg%3E"><style>body{margin:0;background:#a8d47c;color:#1c2a14;font:16px/1.5 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;padding:18px 14px 40px}main{max-width:720px;margin:0 auto}h1{font:1.6rem/1.3 system-ui,sans-serif;margin:4px 0 8px}.sub{margin:2px 0 14px;color:#34482a}.band{background:#80a862;border-bottom:3px solid #1c2a14;padding:10px 12px 8px;font:.7rem/1.6 system-ui,sans-serif;overflow-wrap:anywhere}.band a{color:#1c2a14;text-decoration:none}.band a:hover{text-decoration:underline}.box{background:#c4e4a0;border:2px solid #1c2a14;border-top:0;padding:10px 12px 12px}.quick{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 14px}button,.btn{font:.65rem/1.4 system-ui,sans-serif;background:#1c2a14;color:#a8d47c;border:0;padding:10px 12px 8px;cursor:pointer;text-decoration:none;display:inline-block}.quick button{background:#c4e4a0;color:#1c2a14;border:2px solid #1c2a14;padding:8px 9px 6px;font-size:.6rem}.tools{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}.hint{font-size:.9rem;color:#34482a;margin:0 0 8px}ul{list-style:none;margin:0;padding:0}li{display:flex;align-items:center;gap:8px;padding:8px 2px;border-top:1px solid #80a862}li .n{flex:1;min-width:0;overflow-wrap:anywhere}li .n a{color:#1c2a14;font-weight:700;text-decoration:none}li .s{color:#34482a;font-size:.85rem;white-space:nowrap}li .a{display:flex;gap:6px}li .a a,li .a button{padding:7px 8px 5px;font-size:.55rem}li .a .del{background:#a8321e;color:#fff}.bar{height:14px;border:2px solid #1c2a14;background:#eef7e2;margin:4px 0 2px}.bar div{height:100%;background:#1c2a14;width:0}#prog p{margin:6px 0 0;font-size:.9rem}.drop{outline:3px dashed #1c2a14;outline-offset:-6px}.note{font-size:.85rem;color:#34482a;margin-top:14px}.sel{display:flex;flex-wrap:wrap;gap:6px;align-items:center;background:#eef7e2;border:2px solid #1c2a14;padding:8px;margin:0 0 8px}.sel span{flex:1 1 100%;font:.6rem/1.5 system-ui,sans-serif;overflow-wrap:anywhere}.sel button{padding:7px 8px 5px;font-size:.55rem}li input[type=checkbox]{width:22px;height:22px;margin:0;flex:none;accent-color:#1c2a14}input[type=text]{width:100%;box-sizing:border-box;font:inherit;padding:10px;border:2px solid #1c2a14;background:#eef7e2}[hidden]{display:none!important}
+nav button[aria-pressed=true]{background:#1c2a14;color:#c4e4a0}
+.actions,.filters{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:8px 0}
+.actions label{cursor:pointer}
+.card{border-top:1px solid #80a862;padding:8px 0;overflow-wrap:anywhere}
+.card img{object-fit:contain;width:56px;height:56px;image-rendering:pixelated}
+.card canvas{image-rendering:pixelated;margin-right:8px}
+dialog{max-width:min(640px,90vw);background:#c4e4a0;border:2px solid #1c2a14}
+dialog img{display:block;max-width:100%;max-height:70vh;object-fit:contain;image-rendering:pixelated}
+section h2{font:inherit;font-weight:700;margin:0 0 8px}
+.status{min-height:1.5em}
+</style></head><body><main><h1>ZENEST</h1><section id="login" hidden><p class=sub>File Manager</p><div class=band>ACCESS CODE</div><div class=box><p class=hint>Type the code shown on Zenest's FILE TRANSFER > WI-FI screen (or scan its QR code).</p><form method=get action=/><input type=text name=k inputmode=numeric autocomplete=off maxlength=6><p><button type=submit>OPEN</button></p></form></div></section><div id="manager" hidden><nav class=quick aria-label="File Manager"><button data-tab="games" aria-pressed="false">Games &amp; Saves</button><button data-tab="photos" aria-pressed="false">Photos</button><button data-tab="shells" aria-pressed="false">Shells</button><button data-tab="files" aria-pressed="false">Files</button></nav><p id="status" class="hint status" role="status"></p><section id="views" class="box" hidden></section><section id="files" hidden><p class=sub>SD card files <span id=free></span></p><div class=quick><button data-d=/>ALL</button><button data-d=/roms>ROMS</button><button data-d=/saves>SAVES</button><button data-d=/dlc>DLC</button><button data-d=/screenshots>SCREENSHOTS</button><button data-d=/exports>EXPORTS</button><button data-d=/update>UPDATE</button></div><div class=band id=path></div><div class=box id=box><p class=hint id=hint></p><div class=tools><label class=btn>UPLOAD FILES<input type=file id=up multiple hidden></label><label class=btn>UPLOAD FOLDER<input type=file id=upd webkitdirectory multiple hidden></label><button id=nf>NEW FOLDER</button></div><div id=sel></div><div id=prog></div><ul id=list></ul></div><p class=note>Tick files or folders to rename, move or copy them: MOVE or COPY, open the folder they should go to, then PASTE HERE.</p><p class=note>You can also drop files or whole folders on this page to upload them into the open folder. Keep Zenest on its FILE TRANSFER > WI-FI screen while you work.</p><p class=note>Chrome may call a download insecure. That is because this page uses http: devices on a home network cannot get the certificate https needs. The file comes straight from your Zenest, so choose Keep.</p></section></div></main><script>
+var D='/',L=[];function $(i){return document.getElementById(i)}function E(s){return String(s).replace(/[&<>"']/g,function(c){return'&#'+c.charCodeAt(0)+';'})}function F(n){return n>=1073741824?(n/1073741824).toFixed(1)+' GB':n>=1048576?(n/1048576).toFixed(1)+' MB':n>=1024?Math.round(n/1024)+' KB':n+' B'}function J(d,n){return d=='/'?'/'+n:d+'/'+n}var H={'/roms':'Your game ROMs (.bin files).','/saves':'Zenest saves (one per game, plus safety copies). Download them to back them up.','/dlc':'DLC files, one folder per game: ID, IDL, PS, 4U, 4UPLUS. Then in the game: quick menu > DLC > ADD FROM SD.','/screenshots':'Screenshots (quick menu > SCREENSHOT IN 3S).','/exports':'Exported saves (quick menu > EXPORT SAVE).','/update':'Put tamanest.bin here, then on Zenest: SETTINGS > UPDATE > SD CARD.'};function load(d){fetch('/api/list?d='+encodeURIComponent(d)).then(function(r){return r.json()}).then(function(j){if(j.error){alert(j.error);if(d!='/')load('/');return}D=d;L=j.items;$('free').textContent='- '+F(j.free)+' free of '+F(j.total);var p=d.split('/').filter(Boolean),h='<a href=# data-d=/>SD CARD</a>',a='';p.forEach(function(x){a+='/'+x;h+=' / <a href=# data-d="'+E(a)+'">'+E(x.toUpperCase())+'</a>'});$('path').innerHTML=h;$('hint').textContent=H[d.toLowerCase()]||'';var it=j.items.slice().sort(function(x,y){return(y.d-x.d)||x.n.toLowerCase().localeCompare(y.n.toLowerCase())}),s='';if(d!='/')s+='<li><span class=n><a href=# data-d="'+E(d.substring(0,d.lastIndexOf('/'))||'/')+'">.. (up)</a></span></li>';it.forEach(function(x){var f=J(d,x.n),q=encodeURIComponent(f);if(x.d)s+='<li><input type=checkbox data-k=1 data-c="'+E(f)+'"><span class=n><a href=# data-d="'+E(f)+'">'+E(x.n)+' /</a></span><span class=a><button class=del data-x="'+E(f)+'">DELETE</button></span></li>';else s+='<li><input type=checkbox data-k=0 data-c="'+E(f)+'"><span class=n>'+E(x.n)+'</span><span class=s>'+F(x.s)+'</span><span class=a>'+(/\.bmp$/i.test(x.n)?'<a class=btn target=_blank href="/api/get?inline=1&f='+q+'">VIEW</a>':'')+'<a class=btn href="/api/get?f='+q+'" download>DOWNLOAD</a><button class=del data-x="'+E(f)+'">DELETE</button></span></li>'});if(!it.length)s+='<li><span class=n>(empty folder)</span></li>';$('list').innerHTML=s;bars()}).catch(function(){alert('Zenest did not answer. Is its FILE TRANSFER > WI-FI screen still open?')})}document.addEventListener('click',function(e){var t=e.target.closest('[data-d],[data-x],[data-o]');if(!t)return;e.preventDefault();if(t.dataset.o!==undefined)return op(t.dataset.o);if(t.dataset.d!==undefined)return load(t.dataset.d);var f=t.dataset.x;if(!confirm('Delete '+f.substring(f.lastIndexOf('/')+1)+'? This cannot be undone.'))return;fetch('/api/del?f='+encodeURIComponent(f),{method:'POST'}).then(function(r){return r.json()}).then(function(j){if(j.error)alert(j.error);load(D)})});var C=null,NA='Zenest did not answer. Is its FILE TRANSFER > WI-FI screen still open?';function S(){return Array.prototype.slice.call(document.querySelectorAll('[data-c]:checked'))}function bars(){var s=S(),h='';if(s.length){var fo=s.every(function(c){return c.dataset.k=='0'});h+='<div class=sel><span>'+s.length+' SELECTED</span>'+(s.length==1?'<button data-o=ren>RENAME</button>':'')+'<button data-o=mv>MOVE</button>'+(fo?'<button data-o=cp>COPY</button>':'')+'<button data-o=clr>CLEAR</button></div>'}if(C){var nm=C.items.map(function(x){return x.n}).join(', ');if(nm.length>70)nm=nm.slice(0,67)+'...';h+='<div class=sel><span>'+(C.op=='mv'?'TO MOVE':'TO COPY')+' ('+C.items.length+'): '+E(nm)+'</span><button data-o=paste>PASTE HERE</button><button data-o=cancel>CANCEL</button></div>'}$('sel').innerHTML=h}function post(u){return fetch(u,{method:'POST'}).then(function(r){return r.json()})}function op(o){var s=S();if(o=='clr'){s.forEach(function(c){c.checked=false});return bars()}if(o=='cancel'){C=null;return bars()}if(o=='mv'||o=='cp'){C={op:o,items:s.map(function(c){var f=c.dataset.c;return{f:f,n:f.substring(f.lastIndexOf('/')+1),d:c.dataset.k=='1'}})};s.forEach(function(c){c.checked=false});return bars()}if(o=='ren'){var f=s[0].dataset.c,n=f.substring(f.lastIndexOf('/')+1),rom=s[0].dataset.k=='0'&&/^\/roms(\/|$)/i.test(D);var m=prompt('New name for '+n+':'+(rom?'\n(A game keeps its save under its file name. Rename its files in SAVES too, or it starts fresh.)':''),n);if(!m||(m=m.trim())==n)return;if(/[\/\\:*?"<>|]/.test(m))return alert('A name cannot contain / \\ : * ? " < > |');return post('/api/move?f='+encodeURIComponent(f)+'&t='+encodeURIComponent(J(D,m))).then(function(j){if(j.error)alert(j.error);load(D)}).catch(function(){alert(NA);load(D)})}if(o=='paste')paste()}function paste(){var c=C,i=0,P=$('prog');C=null;bars();function have(m){return L.filter(function(y){return y.n.toLowerCase()==m.toLowerCase()})[0]}function next(){if(i>=c.items.length){P.innerHTML='';return load(D)}var x=c.items[i++],par=x.f.substring(0,x.f.lastIndexOf('/'))||'/',n=x.n,o=0;if(c.op=='mv'){if(par==D)return next();if(x.d&&(D+'/').toLowerCase().indexOf((x.f+'/').toLowerCase())==0){alert(n+' cannot go inside itself.');return next()}}else if(par==D){var b=n,e='',k=n.lastIndexOf('.');if(k>0){b=n.slice(0,k);e=n.slice(k)}n=b+' copy'+e;for(var q=2;have(n);q++)n=b+' copy '+q+e}var h=have(n);if(h){if(h.d||x.d){alert(n+' is already in this folder, so it was left where it was.');return next()}if(!confirm(n+' is already in this folder. Replace it?'))return next();o=1}P.innerHTML='<p>'+(c.op=='mv'?'Moving ':'Copying ')+E(n)+' ('+i+' of '+c.items.length+')</p>';post('/api/'+(c.op=='mv'?'move':'copy')+'?f='+encodeURIComponent(x.f)+'&t='+encodeURIComponent(J(D,n))+(o?'&o=1':'')).then(function(j){if(j.error)alert(n+': '+j.error);next()}).catch(function(){alert(NA);load(D)})}next()}$('list').addEventListener('change',bars);$('nf').onclick=function(){var n=prompt('Name of the new folder:');if(!n)return;fetch('/api/mkdir?d='+encodeURIComponent(J(D,n.trim())),{method:'POST'}).then(function(r){return r.json()}).then(function(j){if(j.error)alert(j.error);load(D)})};function up(items,dirs){if(activeTab!=='files')return;var i=0,P=$('prog'),need={};(dirs||[]).forEach(function(d){need[d]=1});items.forEach(function(x){var k=x.p.split('/');for(var n=1;n<k.length;n++)need[k.slice(0,n).join('/')]=1});var mk=Object.keys(need).sort(function(a,b){return a.split('/').length-b.split('/').length||a.localeCompare(b)});function mkd(){if(!mk.length)return next();var d=mk.shift();P.innerHTML='<p>Making folder '+E(d)+'</p>';fetch('/api/mkdir?d='+encodeURIComponent(J(D,d)),{method:'POST'}).then(function(r){return r.json().then(function(j){if(j.error&&r.status!=409){alert('Could not make the folder '+d+': '+j.error);return load(D)}mkd()})}).catch(function(){alert('Zenest did not answer. Is its FILE TRANSFER > WI-FI screen still open?');load(D)})}function next(){if(i>=items.length){setTimeout(function(){P.innerHTML=''},4000);return load(D)}var it=items[i++],f=it.f;if(it.p.indexOf('/')<0&&L.some(function(x){return!x.d&&x.n.toLowerCase()==f.name.toLowerCase()})&&!confirm(f.name+' is already there. Replace it?'))return next();P.innerHTML='<p>Uploading '+E(it.p)+' ('+i+' of '+items.length+')</p><div class=bar><div id=b></div></div><p id=pt></p>';var x=new XMLHttpRequest();x.open('POST','/api/put?f='+encodeURIComponent(J(D,it.p)));x.upload.onprogress=function(e){if(e.lengthComputable){$('b').style.width=(100*e.loaded/e.total)+'%';$('pt').textContent=F(e.loaded)+' of '+F(e.total)}};x.onload=function(){var j={};try{j=JSON.parse(x.responseText)}catch(e){}if(x.status!=200){alert('Could not upload '+it.p+': '+(j.error||x.status));return load(D)}next()};x.onerror=function(){alert('Upload of '+it.p+' was cut off. Is Zenest still on its FILE TRANSFER > WI-FI screen?');load(D)};x.send(f)}mkd()}function ok(n){return n.charAt(0)!='.'}$('up').onchange=function(){up(Array.prototype.map.call(this.files,function(f){return{f:f,p:f.name}}).filter(function(x){return ok(x.f.name)}));this.value=''};$('upd').onchange=function(){up(Array.prototype.map.call(this.files,function(f){return{f:f,p:f.webkitRelativePath||f.name}}).filter(function(x){return x.p.split('/').every(ok)}));this.value=''};function walk(en,base,items,dirs){return new Promise(function(res){if(!ok(en.name))return res();if(en.isFile)return en.file(function(f){items.push({f:f,p:base+en.name});res()},function(){res()});var p=base+en.name;dirs.push(p);var rd=en.createReader(),all=[];(function more(){rd.readEntries(function(es){if(!es.length)return Promise.all(all.map(function(c){return walk(c,p+'/',items,dirs)})).then(res);all=all.concat(Array.prototype.slice.call(es));more()},function(){res()})})()})}var B=document.body;B.addEventListener('dragover',function(e){e.preventDefault();B.classList.add('drop')});B.addEventListener('dragleave',function(){B.classList.remove('drop')});B.addEventListener('drop',function(e){e.preventDefault();B.classList.remove('drop');var dt=e.dataTransfer,ens=[];if(dt.items)for(var k=0;k<dt.items.length;k++){var g=dt.items[k].webkitGetAsEntry&&dt.items[k].webkitGetAsEntry();if(g)ens.push(g)}if(!ens.length){if(dt.files.length)up(Array.prototype.map.call(dt.files,function(f){return{f:f,p:f.name}}));return}var items=[],dirs=[];Promise.all(ens.map(function(en){return walk(en,'',items,dirs)})).then(function(){if(items.length||dirs.length)up(items,dirs)})});
+
+const shells = '/skins/shells';
+const photos = '/screenshots';
+let activeTab = 'files';
+let viewId = 0;
+let saveDir = '/saves';
+let photoFilter = {game: '', type: '', order: 'newest'};
+const views = $('views');
+
+function apiURL(action, params) {
+    return '/api/' + action + '?' + new URLSearchParams(params);
+}
+async function request(action, params, options) {
+    const response = await fetch(apiURL(action, params), options);
+    const value = await response.json();
+    if (!response.ok || value.error) {
+        const error = new Error(value.error || response.statusText);
+        error.status = response.status;
+        throw error;
+    }
+    return value;
+}
+const write = (action, params, body) => request(action, params, {method: 'POST', body});
+const readFile = (path, inline = false) => apiURL('get', {f: path, ...(inline ? {inline: 1} : {})});
+const listing = async (path) => (await request('list', {d: path})).items;
+async function optionalListing(path) {
+    try { return await listing(path); }
+    catch (error) { if (error.status === 404) return []; throw error; }
+}
+function node(parent, tag, label, klass) {
+    const element = document.createElement(tag);
+    if (label) element.textContent = label;
+    if (klass) element.className = klass;
+    parent.append(element);
+    return element;
+}
+function button(parent, label, action) {
+    node(parent, 'button', label).onclick = () => Promise.resolve().then(action).catch(showError);
+}
+function download(parent, path) {
+    const link = node(parent, 'a', 'Download', 'btn');
+    link.href = readFile(path);
+    link.download = '';
+}
+function title(text) {
+    views.replaceChildren();
+    node(views, 'h2', text);
+}
+function showError(error) { $('status').textContent = error.message; }
+function refresh() { return openTab(activeTab); }
+async function openTab(tab) {
+    activeTab = tab;
+    const id = ++viewId;
+    for (const item of document.querySelectorAll('[data-tab]')) {
+        item.setAttribute('aria-pressed', String(item.dataset.tab === tab));
+    }
+    $('status').textContent = '';
+    $('files').hidden = tab !== 'files';
+    views.hidden = tab === 'files';
+    if (tab === 'files') { load(D); return; }
+    views.ondragover = views.ondrop = null;
+    title('Loading…');
+    try {
+        if (tab === 'games') await showSaves(id);
+        else await showMedia(id, tab === 'shells');
+    } catch (error) { if (id === viewId) { views.replaceChildren(); showError(error); } }
+}
+function upPath(path) { return path.slice(0, path.lastIndexOf('/')) || '/'; }
+function entriesByName(a, b) { return a.n.localeCompare(b.n, undefined, {numeric: true}); }
+function datedFile(entry) {
+    const match = entry.n.match(/^(.*?)[ _-](\d{4}-\d\d-\d\d)[ _-](\d{6})(?:[ _.-].*)?\.[^.]+$/);
+    return match ? {game: match[1], date: match[2] + ' ' + match[3]} : {game: 'Other', date: ''};
+}
+function isBackup(name) {
+    return /\.bak$|\.sav\.prev$|\.sav$/i.test(name);
+}
+function confirmDelete(path) {
+    return confirm('Delete ' + path.split('/').pop() + '? This cannot be undone.');
+}
+async function smallFile(path) {
+    const response = await fetch(readFile(path));
+    if (!response.ok) throw new Error('File unavailable.');
+    if (Number(response.headers.get('Content-Length')) > 128 * 1024) throw new Error('Invalid metadata.');
+    return new Uint8Array(await response.arrayBuffer());
+}
+function addPet(parent, bytes) {
+    if (bytes.length < 8 || String.fromCharCode(...bytes.slice(0, 4)) !== 'PET1') return;
+    const w = bytes[4], h = bytes[5];
+    if (!w || !h || w > 128 || h > 128 || bytes.length < 8 + 2 * w * h) return;
+    const canvas = node(parent, 'canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const scale = Math.min(2, 64 / w, 64 / h);
+    canvas.style.width = w * scale + 'px';
+    canvas.style.height = h * scale + 'px';
+    const ctx = canvas.getContext('2d'), image = ctx.createImageData(w, h);
+    for (let i = 0; i < w * h; i++) {
+        const color = bytes[8 + 2 * i] | (bytes[9 + 2 * i] << 8);
+        if (color === 0xf81f) continue;
+        image.data.set([(color >> 11) * 255 / 31, ((color >> 5) & 63) * 255 / 63,
+            (color & 31) * 255 / 31, 255], i * 4);
+    }
+    ctx.putImageData(image, 0, 0);
+}
+async function showSaves(id) {
+    const dir = saveDir;
+    const entries = (await optionalListing(dir)).sort(entriesByName);
+    if (id !== viewId) return;
+    title(dir === '/saves' ? 'Games & Saves' : dir.slice(7).split('/').join(' / '));
+    if (dir !== '/saves') button(views, 'Back', () => { saveDir = upPath(dir); return refresh(); });
+    const state = entries.find(x => !x.d && x.n.toLowerCase() === 'state.sav');
+    const gameDepth = dir.split('/').length;
+    if (!entries.length) node(views, 'p', 'No saves here.', 'hint');
+    for (const entry of entries) {
+        if (entry.d && entry.n.toLowerCase() !== 'backups') {
+            const row = node(views, 'div', '', 'card');
+            button(row, entry.n, () => { saveDir = J(dir, entry.n); return refresh(); });
+        } else if (!entry.d && dir === '/saves' && isBackup(entry.n)) {
+            const row = node(views, 'div', entry.n + ' ', 'card');
+            download(row, J(dir, entry.n));
+        }
+    }
+    if (gameDepth < 4 || (!state && !entries.some(x => x.n.toLowerCase() === 'metadata.txt'))) return;
+    const card = node(views, 'div', '', 'card');
+    const byName = new Map(entries.map(x => [x.n.toLowerCase(), x.n]));
+    if (byName.has('metadata.txt')) {
+        try {
+            const label = new TextDecoder().decode(await smallFile(J(dir, byName.get('metadata.txt')))).split(/[\r\n]/)[0].trim();
+            if (label) node(card, 'p', label);
+        } catch {}
+    }
+    const portrait = node(card, 'div');
+    if (byName.has('state.pet')) smallFile(J(dir, byName.get('state.pet'))).then(bytes => addPet(portrait, bytes)).catch(() => {});
+    if (byName.has('state.age')) smallFile(J(dir, byName.get('state.age'))).then(bytes => {
+        if (bytes.length >= 8 && String.fromCharCode(...bytes.slice(0, 4)) === 'PAG1')
+            node(portrait, 'small', 'Age ' + bytes[4] + (bytes[5] === 255 ? '' : ' / Gen ' + bytes[5]));
+    }).catch(() => {});
+    if (!state) { node(card, 'p', 'No current save.', 'hint'); return; }
+    const controls = node(card, 'div', 'Current save · ' + F(state.s), 'actions');
+    if (state.m > 0) node(card, 'p', 'Last save ' + new Date(state.m * 1000).toLocaleString(), 'hint');
+    const current = J(dir, state.n);
+    download(controls, current);
+    const replace = node(controls, 'label', 'Replace save', 'btn');
+    const upload = node(replace, 'input');
+    upload.type = 'file';
+    upload.accept = '.sav,.bak';
+    upload.hidden = true;
+    upload.onchange = async () => {
+        const file = upload.files[0];
+        if (!file || !confirm('Replace the current save? A backup will be kept.')) { upload.value = ''; return; }
+        upload.disabled = true;
+        try {
+            const folder = J(dir, 'backups');
+            await write('mkdir', {d: folder}).catch(error => { if (error.status !== 409) throw error; });
+            const incoming = J(folder, 'import-' + Date.now() + '.sav');
+            await write('put', {f: incoming}, file);
+            await write('restore', {f: incoming});
+            await refresh();
+            $('status').textContent = 'Save restored. The previous save is in Backups.';
+        } catch (error) { showError(error); }
+        finally { upload.value = ''; upload.disabled = false; }
+    };
+    button(controls, 'Delete save', async () => {
+        if (confirmDelete(current)) { await write('del', {f: current}); await refresh(); }
+    });
+    const backupDir = J(dir, byName.get('backups') || 'backups');
+    const backups = byName.has('backups') ? await optionalListing(backupDir) : [];
+    if (id !== viewId) return;
+    const versions = backups.filter(x => !x.d && isBackup(x.n)).map(x => J(backupDir, x.n))
+        .concat(entries.filter(x => !x.d && /^state\./i.test(x.n) && isBackup(x.n) && x !== state).map(x => J(dir, x.n)));
+    if (!versions.length) return;
+    const details = node(card, 'details');
+    node(details, 'summary', 'Backups (' + versions.length + ')');
+    for (const path of versions.sort().reverse()) {
+        const row = node(details, 'div', path.split('/').pop(), 'actions');
+        download(row, path);
+        button(row, 'Restore', async () => {
+            if (!confirm('Overwrite the current save with this backup? The current save will be kept in Backups.')) return;
+            await write('restore', {f: path});
+            await refresh();
+            $('status').textContent = 'Save restored.';
+        });
+        button(row, 'Delete', async () => {
+            if (confirmDelete(path)) { await write('del', {f: path}); await refresh(); }
+        });
+    }
+}
+async function imageAsPNG(file) {
+    const photo = new Image();
+    const url = URL.createObjectURL(file);
+    try {
+        photo.src = url;
+        await photo.decode();
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 480;
+        const side = Math.min(photo.naturalWidth, photo.naturalHeight);
+        canvas.getContext('2d').drawImage(photo, (photo.naturalWidth - side) / 2,
+            (photo.naturalHeight - side) / 2, side, side, 0, 0, 480, 480);
+        return await new Promise((resolve, reject) => canvas.toBlob(
+            blob => blob ? resolve(blob) : reject(new Error('Could not convert image.')), 'image/png'));
+    } finally { URL.revokeObjectURL(url); }
+}
+function preview(path) {
+    const dialog = node(document.body, 'dialog');
+    const image = node(dialog, 'img');
+    image.src = readFile(path, true);
+    image.alt = path.split('/').pop();
+    const bar = node(dialog, 'div', '', 'actions');
+    download(bar, path);
+    if (/\.bmp$/i.test(path)) button(bar, 'Download PNG', async () => {
+        await image.decode();
+        const canvas = document.createElement('canvas');
+        canvas.width = image.naturalWidth;
+        canvas.height = image.naturalHeight;
+        canvas.getContext('2d').drawImage(image, 0, 0);
+        const link = document.createElement('a');
+        link.download = image.alt.replace(/\.bmp$/i, '.png');
+        link.href = canvas.toDataURL('image/png');
+        link.click();
+    });
+    button(bar, 'Close', () => dialog.close());
+    dialog.onclose = () => dialog.remove();
+    dialog.showModal();
+}
+async function showMedia(id, isShell) {
+    const directory = isShell ? shells : photos;
+    let entries = (await optionalListing(directory)).filter(x => !x.d && /\.(bmp|gif|png|jpe?g)$/i.test(x.n));
+    if (id !== viewId) return;
+    title(isShell ? 'Shells' : 'Photos');
+    if (isShell) {
+        const actions = node(views, 'div', '', 'actions');
+        const label = node(actions, 'label', 'Upload images', 'btn');
+        const input = node(label, 'input');
+        input.type = 'file'; input.accept = 'image/*'; input.multiple = true; input.hidden = true;
+        const upload = async (files) => {
+            const existing = new Set(entries.map(x => x.n.toLowerCase()));
+            for (const file of files) {
+                const name = file.name.replace(/\.[^.]+$/, '') + '.png';
+                if (!name || (existing.has(name.toLowerCase()) && !confirm('Replace ' + name + '?'))) continue;
+                $('status').textContent = 'Uploading ' + name;
+                await write('put', {f: J(shells, name)}, await imageAsPNG(file));
+                existing.add(name.toLowerCase());
+            }
+            await refresh();
+        };
+        input.onchange = () => upload([...input.files]).catch(showError);
+        views.ondragover = event => event.preventDefault();
+        views.ondrop = event => { event.preventDefault(); upload([...event.dataTransfer.files]).catch(showError); };
+        node(views, 'p', 'Images are cropped to 480 × 480 PNG. Choose one on the board in Display → Shell → Custom.', 'hint');
+    } else {
+        views.ondragover = views.ondrop = null;
+        const filters = node(views, 'div', '', 'filters');
+        const select = (label, key, options) => {
+            const field = node(filters, 'label', label + ' ');
+            const input = node(field, 'select');
+            for (const [value, text] of options) node(input, 'option', text).value = value;
+            input.value = photoFilter[key];
+            input.onchange = () => { photoFilter[key] = input.value; refresh(); };
+        };
+        select('Game', 'game', [['', 'All games'], ...[...new Set(entries.map(x => datedFile(x).game))].sort().map(x => [x, x])]);
+        select('Type', 'type', [['', 'All'], ['picture', 'Pictures'], ['gif', 'GIFs']]);
+        select('Sort', 'order', [['newest', 'Newest'], ['game', 'Game']]);
+        entries = entries.filter(x => (!photoFilter.game || datedFile(x).game === photoFilter.game) &&
+            (!photoFilter.type || (/\.gif$/i.test(x.n) ? 'gif' : 'picture') === photoFilter.type));
+        if (photoFilter.order === 'newest') entries.sort((a, b) => datedFile(b).date.localeCompare(datedFile(a).date) || entriesByName(a, b));
+    }
+    if (isShell || photoFilter.order === 'game') entries.sort(entriesByName);
+    if (!entries.length) node(views, 'p', isShell ? 'No custom shells.' : 'No photos found.', 'hint');
+    const selected = [];
+    if (!isShell && entries.length > 1) {
+        const bulk = node(views, 'div', '', 'actions');
+        button(bulk, 'Select all shown', () => selected.forEach(x => { x.box.checked = true; }));
+        button(bulk, 'Delete selected', async () => {
+            const items = selected.filter(x => x.box.checked);
+            if (!items.length || !confirm('Delete ' + items.length + ' selected files?')) return;
+            for (const item of items) await write('del', {f: item.path});
+            await refresh();
+        });
+    }
+    for (const entry of entries) {
+        const path = J(directory, entry.n);
+        const row = node(views, 'div', '', 'card');
+        const label = node(row, 'label');
+        if (!isShell) {
+            const box = node(label, 'input');
+            box.type = 'checkbox';
+            selected.push({box, path});
+        }
+        node(label, 'span', entry.n);
+        const actions = node(row, 'div', '', 'actions');
+        if (isShell) {
+            const thumb = node(actions, 'img');
+            thumb.alt = '';
+            thumb.loading = 'lazy';
+            thumb.src = readFile(path, true);
+        }
+        button(actions, 'Preview', () => preview(path));
+        download(actions, path);
+        button(actions, 'Rename', async () => {
+            const name = prompt('New name', entry.n)?.trim();
+            if (!name || name === entry.n) return;
+            if (/[\/\\]/.test(name) || name.split('.').pop().toLowerCase() !== entry.n.split('.').pop().toLowerCase())
+                throw new Error('Keep the same file extension and use a filename without folders.');
+            await write('move', {f: path, t: J(directory, name)});
+            await refresh();
+        });
+        button(actions, 'Delete', async () => {
+            if (confirmDelete(path)) { await write('del', {f: path}); await refresh(); }
+        });
+    }
+}
+document.querySelectorAll('[data-tab]').forEach(btn => {
+    btn.onclick = () => {
+        views.ondragover = views.ondrop = null;
+        openTab(btn.dataset.tab);
+    };
+});
+request('list', {d: '/'}).then(() => {
+    $('manager').hidden = false;
+    openTab('files');
+}).catch(error => {
+    $('login').hidden = false;
+    if (error.status !== 403 || error.message.startsWith('Too many'))
+        node($('login'), 'p', error.message, 'hint');
+});
+</script></body></html>

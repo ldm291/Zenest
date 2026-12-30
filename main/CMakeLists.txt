@@ -36,6 +36,17 @@ if(TAMANEST_PIX_SKIP_UNCHANGED)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE TAMANEST_PIX_SKIP_UNCHANGED=1)
 endif()
 
+# Store the unified File Manager page compressed in flash.
+idf_build_get_property(ZENEST_PY PYTHON)
+set(MANAGER_HTML "${CMAKE_CURRENT_SOURCE_DIR}/web/file_manager.html")
+set(MANAGER_GZ "${CMAKE_CURRENT_BINARY_DIR}/file_manager.html.gz")
+add_custom_command(OUTPUT "${MANAGER_GZ}"
+    COMMAND "${ZENEST_PY}" -c "import gzip,pathlib,sys;pathlib.Path(sys.argv[2]).write_bytes(gzip.compress(pathlib.Path(sys.argv[1]).read_bytes(),compresslevel=9,mtime=0))"
+            "${MANAGER_HTML}" "${MANAGER_GZ}"
+    DEPENDS "${MANAGER_HTML}" VERBATIM)
+add_custom_target(zenest_file_manager DEPENDS "${MANAGER_GZ}")
+target_add_binary_data(${COMPONENT_LIB} "${MANAGER_GZ}" BINARY DEPENDS zenest_file_manager)
+
 # 2026-12-28 crash reports: our hook runs inside ESP-IDF's crash handler first (main/report.c)
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
 
@@ -55,6 +66,10 @@ endif()
 
 # 2026-12-03: the firmware is built for size (room for Bluetooth); main keeps -O2 (screen conversion, sound, emulator glue)
 target_compile_options(${COMPONENT_LIB} PRIVATE -O2)
+# Keep the new OTA image within the fixed 3 MiB slot. main.c's real-time
+# loops retain -O2 locally, and the emulator components keep their own flags.
+set_property(SOURCE main.c APPEND PROPERTY COMPILE_OPTIONS -Os)
+
 idf_component_get_property(LVGL_LIB lvgl__lvgl COMPONENT_LIB)
 target_compile_options(
     ${LVGL_LIB}

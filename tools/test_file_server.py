@@ -62,7 +62,7 @@ static int xTaskCreateWithCaps(void (*fn)(void *),const char *name,int size,void
 }
 static int httpd_start(httpd_handle_t *h,httpd_config_t *c) {
     assert(c->stack_size==8192 && c->task_caps==(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
-    assert(c->max_open_sockets+3<=10 && c->max_uri_handlers==8);
+    assert(c->max_open_sockets+3<=10 && c->max_uri_handlers==9);
     registered=0;
     if (failure==4) return 12;
     *h=take(); return ESP_OK;
@@ -80,6 +80,7 @@ static int api(httpd_req_t *r) {return ESP_OK;}
 #define h_mkdir api
 #define h_move api
 #define h_copy api
+#define h_restore api
 void file_server_stop(void);
 '''
 code += src[src.index('#define FBUF'):src.index('static volatile bool s_stopping;')]
@@ -87,12 +88,12 @@ code += src[src.index('static esp_err_t transfer_fail('):src.index('void file_se
 code += src[src.index('void file_server_stop(void)\n{'):].split('\n}',1)[0]+'\n}\n'
 code += r'''
 int main(void) {
-    for (int i=1;i<=12;i++) {
+    for (int i=1;i<=13;i++) {
         failure=i;
         assert(file_server_start("123456")==(i<4?ESP_ERR_NO_MEM:i==4?12:13));
         assert(!s_buf && !s_srv && !s_worker && !s_jobs && !s_code[0] && allocations==0);
         failure=0;
-        assert(file_server_start("654321")==ESP_OK && registered==8 && !s_stopping);
+        assert(file_server_start("654321")==ESP_OK && registered==9 && !s_stopping);
         assert(file_server_start("123456")==ESP_OK && !strcmp(s_code,"654321"));
         file_server_stop(); file_server_stop();
         assert(!allocations && !s_code[0]);
@@ -107,4 +108,4 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["clang","-std=c11","-O1","-fsanitize=address,undefined",
                     "-x","c","-","-o","test"],input=code,text=True,cwd=tmp,check=True)
     subprocess.run(["./test"],cwd=tmp,check=True)
-print("PASS: PSRAM startup, 8 routes, 12 injected failures with retries, repeated stop, share conflict")
+print("PASS: PSRAM startup, 9 routes, 13 injected failures with retries, repeated stop, share conflict")

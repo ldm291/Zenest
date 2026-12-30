@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // TamaNest AMOLED 2.16, Digimon Color and Pendulum Color adapter. 2026-12-21
 #include "dmc.h"
+#include "dmc_bank.h"
 #include "gpce4.h"
 #include <algorithm>
 #include <cerrno>
@@ -104,6 +105,8 @@ struct Dmc {
     unsp_20_device c;
     SparseRom rom;
     const Edition *ed;
+    uint8_t bank_edition;
+    uint64_t bank_seen; // Runtime only. Saved is unchanged.
     void (*release)(void *);
     uint8_t *bios;
     Saved *save;
@@ -321,6 +324,8 @@ DmcResult dmc_open(Dmc **out,const char *image,const char *mask,uint32_t fp,
     if(!mem) return DMC_NOMEM;
     auto d=new(mem) Dmc{};
     d->release=release; d->ed=ed;
+    const unsigned number=1+(ed-editions);
+    d->bank_edition=fp==DMC_FP_V6 ? uint8_t(DB_MOD) : uint8_t(number+(number>=DB_MOD));
     auto r=d->load(image,mask,alloc);
     if(r!=DMC_OK){dmc_close(d);return r;}
     d->boot(); *out=d;
@@ -426,6 +431,9 @@ PetLayout layout(const Edition &e) {
 void remember_pet(Dmc *d) {
     const auto m=layout(*d->ed);
     auto r=d->g.ram, p=r+0x608+9*12;
+    if (r[m.home]==4 && r[m.home+1]==4 && r[m.pet]==0x9876 && !r[m.pet+m.flag] &&
+        r[m.pet+4]<dmc_bank_count(d->bank_edition))
+        d->bank_seen |= uint64_t(1)<<r[m.pet+4];
     if(r[m.home]!=4 || r[m.home+1]!=4 || r[m.home+2] || r[m.pet]!=0x9876 ||
        r[m.pet+m.flag] || r[0x7b8]<10 || r[0x7b8]>36 ||
        p[8]!=1 || p[4]!=48 || p[5]!=48 || p[11]>1 || p[0]>=0xfffe ||
@@ -671,6 +679,9 @@ DmcResult dmc_save(Dmc *d,const char *path) {
     return DMC_OK;
 }
 
+
+#include "dmc_bank.inc"
+bool dmc_bank_supported(const Dmc *d) { return d && d->bank_edition != 0; }
 
 #ifdef DMC_TEST
 extern "C" unsigned dmc_test_xros_frame(const Dmc *d) {

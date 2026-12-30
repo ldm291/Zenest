@@ -21,3 +21,5 @@ void file_server_stop(void);
  * `name`. Stop with file_server_stop(). */
 esp_err_t file_server_share_start(const char *path, const char *token, const char *name);
 void file_server_status(fs_status_t *out);
+/* Restore a backup in its own game folder using the Library's save checks. */
+bool file_server_restore_backup(const char *path);

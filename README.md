@@ -1,41 +1,40 @@
-# Zenest firmware
+# Zenest
 
-Firmware for the Waveshare ESP32-S3 Touch AMOLED 2.16, based on [TamaNest](https://github.com/WavieGotchi/TamaNest).
+Firmware for playing Tamagotchi and Digimon on the **Waveshare ESP32-S3 Touch AMOLED 2.16**. Based on TamaNest.
 
-The current build is **Zenest 1.19.1** for the Waveshare ESP32-S3 Touch AMOLED 2.16. If your board already trusts the Zenest signing key, open **Settings → Update → Online**. The same [signed image](web/firmware/tamanest.bin) works for SD updates. A board that still trusts the upstream TamaNest key needs one USB installation of a build with the Zenest public key before it can update over Wi-Fi.
+**1.19.3** adds Digimon Bank, longer ROM names, faster scene changes for Meets/On/Some, and fixes for the Wi-Fi transfer QR and missing pet icons.
 
-## File Transfer
+## On the device
 
-Open **File Transfer → Wi-Fi** and connect your phone or computer to the same network. Enter the underlined address in a browser and use the six-digit code on the board. Press **B: QR** to scan the link instead. **B: Link** returns to the address without restarting the server. **C** stops sharing.
+| Home | Tamagotchi On library | On Magic with a custom shell |
+| :--: | :--: | :--: |
+| <img src="docs/images/home.png" alt="Zenest Home menu on the AMOLED board" width="220"> | <img src="docs/images/pet-list.png" alt="On library with pet portraits, ages and generations" width="220"> | <img src="docs/images/on-magic.png" alt="On Magic running with a custom shell and pet status bars" width="220"> |
 
-## Library and saves
+| Menu settings | Wi-Fi keyboard | On Magic at compact size |
+| :--: | :--: | :--: |
+| <img src="docs/images/menu-settings.png" alt="Menu theme and loading settings" width="220"> | <img src="docs/images/wifi-keyboard.png" alt="Zenest touch keyboard for Wi-Fi setup" width="220"> | <img src="docs/images/on-magic-small.png" alt="On Magic in the compact picture layout with a custom shell" width="220"> |
 
-- Open **Library → Saves** to browse by game. Zenest creates a game folder and a metadata label when it recognises a ROM. The first save creates `state.sav`.
-- Select a backup in the game's `backups/` folder or a supported previous save beside `state.sav`. Check the game, filename and size, then press **B: Overwrite** to restore or **C: Back** to cancel. Restoring requires an existing compatible save. Zenest keeps the previous save as `backups/before-restore-001.sav` or the next free number.
-- Place shell images in `skins/shells/` and menu themes in `skins/themes/`. Open a supported image in **Library → Files** to preview it and press **B: Apply** to choose where to use it.
+## Install over USB
 
-## Use
+Use USB for a first install, recovery, or switching from TamaNest. Back up your microSD card first. This build is for the **AMOLED 2.16** board only.
 
-- Prepare a FAT32 microSD card and put ROM dumps from toys you own in `roms/`.
-- Digimon Color and Pendulum Color also need their own internal ROM in `bios/`.
-- Connect the board over USB and flash a build made for the correct display.
-- The board does not include commercial game ROMs or saves.
-
-## Build
-
-Install ESP-IDF 6.1, then from the project root run:
+1. Download [bootloader.bin](https://raw.githubusercontent.com/ldm291/Zenest/main/web/firmware/bootloader.bin), [partition-table.bin](https://raw.githubusercontent.com/ldm291/Zenest/main/web/firmware/partition-table.bin), [ota_data_initial.bin](https://raw.githubusercontent.com/ldm291/Zenest/main/web/firmware/ota_data_initial.bin), and [tamanest.bin](https://raw.githubusercontent.com/ldm291/Zenest/main/web/firmware/tamanest.bin). Save all four in the same folder.
+2. Install esptool with `python -m pip install esptool`. Connect the board with a USB-C data cable. If the serial port does not appear, hold **BOOT** while connecting the cable.
+3. Open a terminal in the download folder and run the command. Replace `PORT` with your board's port, such as `COM5` or `/dev/cu.usbmodem1101`.
 
 ```sh
-idf.py set-target esp32s3
-idf.py build
+python -m esptool --chip esp32s3 --port PORT write-flash --flash-mode dio --flash-size 16MB --flash-freq 80m 0x0 bootloader.bin 0x8000 partition-table.bin 0x610000 ota_data_initial.bin 0x10000 tamanest.bin
 ```
 
-Run the host UI and save tests with Python 3 and Clang:
+4. Let the board restart. Insert a FAT32 microSD card with your own ROM dumps in `roms/`. Digimon Color and Pendulum Color also need their matching internal ROM in `bios/`. Game ROMs are supplied separately by the user.
 
-```sh
-python3 tools/test_zenest_ui.py
-```
+## Update Zenest
 
-## Credits and license
+- **Wi-Fi** — Go to **Settings → General → Update → Online**.
+- **SD card** — Download the [signed `tamanest.bin`](https://raw.githubusercontent.com/ldm291/Zenest/main/web/firmware/tamanest.bin), copy it to `update/tamanest.bin` on the card, and choose **Settings → General → Update → SD Card**.
 
-Zenest builds on TamaNest, [TamaEmu](https://github.com/maragotchi/tamaemu), [Paramix Studio](https://github.com/mameise/Paramix-Studio), and other components credited in [NOTICE.md](NOTICE.md). See [LICENSE](LICENSE) and the component licenses before redistributing a build. This project is not affiliated with Bandai.
+Save your game and return to Home before updating. Wi-Fi and SD updates require a firmware build that already carries the Zenest public key.
+
+## Credits
+
+Based on [TamaNest](https://github.com/WavieGotchi/TamaNest), with Digimon Bank and Meets/On/Some improvements from Rurounik. See [component credits](NOTICE.md) and the [license](LICENSE). Build with ESP-IDF 6.1 using `idf.py set-target esp32s3` and `idf.py build`.

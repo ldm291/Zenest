@@ -18,9 +18,11 @@ harness = r'''
 #include <stdio.h>
 #include <assert.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #include "font_monocraft_grid.h"
 #define VL 160
+#define SCR_W 480
 #define RGB565(r,g,b) (((r)>>3)<<11 | ((g)>>2)<<5 | ((b)>>3))
 #define swatch_grid_row(...) ((void)0)
 static uint8_t s_vlcd[VL*VL];
@@ -79,16 +81,32 @@ static int qrcodegen_getModule(const uint8_t *qr,int x,int y) {
 }
 static void ovpic_add(const uint16_t *pixels,int w,int h,int x,int y,int dw,int dh) {
     assert(w==h && dw==dh && dw%w==0 && x*2+dw>=478 && x*2+dw<=480);
-    assert(y>=s_ax && y+dh<=s_ax+s_area*424/480);
+    const int gap_top=s_ax+s_area*UI_BODY_Y/480;
+    const int gap_bottom=s_ax+s_area*UI_FOOTER/480;
+    assert(y>gap_top && y+dh<gap_bottom);
+    assert(abs((y-gap_top)-(gap_bottom-y-dh))<=1);
     for(int i=0;i<h;i++) for(int j=0;j<w;j++)
-        assert(pixels[i*w+j]==((i<4 || j<4 || i>=h-4 || j>=w-4)?65535:0));
+        assert(pixels[i*w+j]==((i==0 || j==0 || i==h-1 || j==w-1)?65535:0));
     qr_width=dw;
 }
-static void settings_grid_start(const char *title) {assert(!title);s_mono_count=0;}
+static void settings_grid_start(const char *title) {assert(!strcmp(title," WI-FI TRANSFER"));s_mono_count=0;}
 static void settings_grid_present_hint(const char *hint) {xfer_hint=hint;}
 '''
 harness += section("static void qr_picture(", "static void qr_screen(")
 harness += section("static bool xfer_wants_qr(", "static void xfer_run(void);")
+harness += r'''
+static const char *s_title_right = "SHELL";
+static int target_input, has_game;
+static int run_list(const char *title, const char *const *items, int count, int initial) {
+    assert(!strcmp(title,"COLOR") && !strcmp(s_title_right,"APPLY TO") && initial==0);
+    assert(count==2+has_game && !strcmp(items[count-2],"MENU") && !strcmp(items[count-1],"ALL"));
+    if (has_game) assert(!strcmp(items[0],"THIS GAME"));
+    return target_input;
+}
+'''
+harness += section("enum { SHELL_TARGET_GAME", "static void shared_shell_save(")
+harness += section("#define FRAME_EDGE_PX ", "static bool s_shell_sync")
+harness += section("static bool border_rim_pixel(", "/* Status redraws")
 harness += r'''
 static const int *taps;
 static const int *buttons;
@@ -214,16 +232,28 @@ int main(void) {
     assert(strstr(paragraph,ip) && strstr(paragraph,code) && !strcmp(xfer_hint,"B:QR C:Stop"));
     xfer_screen(ip,code,qr_image,"RECEIVING 100%","123456789012345678901234567...",true,false);
     assert(strstr(paragraph,"100%") && strstr(paragraph,"..."));
-    for(int size=288;size<=480;size+=32) {
+    for(int size=256;size<=480;size+=32) {
         s_area=size; s_ax=(480-size)/2;
         for(int n=21;n<=33;n+=4) {
             uint8_t image[]={(uint8_t)n};
             xfer_screen(ip,code,image,"","",true,true);
-            assert(!strcmp(xfer_hint,"B:Link") && !s_mono_count && s_qr_visible);
-            assert(qr_width>=size*3/5);
+            assert(!strcmp(xfer_hint,"B:Link C:Stop") && !s_mono_count && s_qr_visible);
+            assert(qr_width>=size/2);
         }
     }
     assert(!s_transfer_link);
+    for(has_game=0;has_game<=1;++has_game) {
+        for(target_input=-1;target_input<2+has_game;++target_input) {
+            int expected=target_input<0 ? -1 : target_input+!has_game;
+            assert(shell_apply_target("COLOR",has_game)==expected);
+            assert(!strcmp(s_title_right,"SHELL"));
+        }
+    }
+    s_area=384; s_ax=48; s_round_corners=1;
+    assert(!border_rim_pixel(44,240) && border_rim_pixel(45,240));
+    assert(!border_rim_pixel(46,45) && border_rim_pixel(240,45));
+    s_round_corners=0;
+    assert(border_rim_pixel(46,45) && !border_rim_pixel(240,44));
     s_mono_count=1;
     s_mono_lines[0]=(MonoLine){.text="255.255.255.255",.x=16,.y=156,.scale=1,.ink=2,.advance=12};
     s_transfer_link=ip;
@@ -268,6 +298,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
 # Run the actual SD enumeration functions on an isolated fixture.
 scanner = r'''
+#include <stdint.h>
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -280,14 +311,23 @@ scanner = r'''
 #define MAX_ROMS 256
 #define heap_caps_malloc(size, caps) malloc(size)
 #define ESP_LOGW(...) ((void)0)
-static char s_rom_file[MAX_ROMS][64], s_rom_dir[MAX_ROMS][48];
+#define EXT_RAM_BSS_ATTR
+enum { RF_NAME_MAX = 200, RF_DIR_MAX = 128, RF_PATH_MAX = 16 + RF_DIR_MAX + RF_NAME_MAX };
+static char s_rom_file[MAX_ROMS][64], s_rom_dir[MAX_ROMS][RF_DIR_MAX];
+static const char *s_rom_real[MAX_ROMS];
 static int s_rom_count;
+static uint32_t rs_fnv(const uint8_t *data, size_t len) {
+    uint32_t h = 2166136261u;
+    while (len--) h = (h ^ *data++) * 16777619u;
+    return h;
+}
 static bool rom_image_file(const char *path) { (void)path; return false; }
 static bool rom_listed(const char *file) {
     for (int i=0;i<s_rom_count;++i) if (!strcasecmp(s_rom_file[i],file)) return true;
     return false;
 }
 '''
+scanner += section("static char *s_rf_arena;", "static void rom_full_path(")
 scanner += section("static bool scan_dir(void)\n{", "\n}\n") + "\n}\n"
 scanner += r'''
 #define SCR_W 4
@@ -364,6 +404,9 @@ static int simulate_rename(const char *src, const char *dst) {
 ''' + (main / "library_backup.inc").read_text() + '\n#undef rename\n')
 scanner += 'static const char *save_group(const char *romfile) { (void)romfile; return "COLOUR TMGC/ON"; }\n'
 scanner += section("static bool save_mkdirs(", "/* Read saves/<rom>.pet")
+scanner += section("#define PET_MAX ", "/* Pictures drawn over")
+scanner += section("static bool pet_has_ink(", "/* One game's list entry")
+scanner += section("static void pet_stamps(", "static uint32_t pet_look(")
 pix_code = (main / "pix_menu.inc").read_text()
 para_code = (main / "paradise_simple.inc").read_text()
 scanner += pix_code[pix_code.index("static bool save_or_backup_exists("):pix_code.index("typedef struct {\n    char magic[4];")]
@@ -481,9 +524,17 @@ int main(int argc, char **argv) {
     assert(n==3 && rows[0].directory && rows[1].directory && !rows[2].directory);
     }
     assert(scan_dir());
-    assert(s_rom_count==(argc>1 ? MAX_ROMS : 2));
+    assert(s_rom_count==(argc>1 ? MAX_ROMS : 4));
     if (argc>1) return 0;
-    assert(!strcmp(s_rom_dir[1],"a/b/c/d"));
+    int long_names = 0;
+    for (int i = 0; i < s_rom_count; ++i) {
+        if (!s_rom_real[i]) continue;
+        assert(strlen(s_rom_file[i]) < 64 && strchr(s_rom_file[i], '~'));
+        assert(strlen(rom_real_name(s_rom_file[i])) >= 64 && !strcmp(s_rom_dir[i], "a/b/c/d"));
+        for (int j = 0; j < i; ++j) assert(strcasecmp(s_rom_file[i], s_rom_file[j]));
+        ++long_names;
+    }
+    assert(long_names == 2);
     assert(mkdir("sd/skins",0777)==0 || errno==EEXIST);
     FILE *file=fopen("sd/skins/Preview.PNG","wb");
     assert(file && fclose(file)==0);
@@ -632,6 +683,21 @@ int main(int argc, char **argv) {
     save_output_path(path,sizeof path,"Fairy.bin",".pet");
     file=fopen(path,"wb");
     assert(file && fclose(file)==0);
+    uint32_t before[6], after[6];
+    pet_stamps("Fairy.bin", before);
+    assert(before[2]==0 && before[4]==UINT32_MAX);
+    PetPic pet={.magic=PET_MAGIC,.w=2,.h=1,.px={PET_KEY,PET_KEY}};
+    assert(!pet_has_ink(&pet));
+    pet.px[1]=0;
+    assert(pet_has_ink(&pet));
+    file=fopen(path,"wb");
+    assert(file && fwrite(&pet,1,12,file)==12 && fclose(file)==0);
+    pet_stamps("Fairy.bin", after);
+    assert(after[2]==12 && memcmp(before,after,sizeof before));
+    file=fopen("sd/saves/Legacy.pet","wb");
+    assert(file && fputc('L',file)!=EOF && fclose(file)==0);
+    pet_stamps("Legacy.bin", after);
+    assert(after[2]==1 && after[0]==UINT32_MAX);
     const char *directory="sd/saves/COLOUR TMGC/ON/Fairy.bin/backups";
     assert(mkdir(directory, 0777)==0);
     file=fopen("sd/saves/COLOUR TMGC/ON/Fairy.bin/backups/state.pet","wb");
@@ -702,7 +768,9 @@ with tempfile.TemporaryDirectory() as tmp:
     (sd / "nested").mkdir(parents=True)
     (sd / "roms/a/b/c/d").mkdir(parents=True)
     for file in ("One.PNG", "nested/Two.bmp", "nested/.hidden.png", "nested/A.GIF",
-                 "nested/B.Jpg", "nested/C.jpeg", "roms/base.bin", "roms/a/b/c/d/extra.bin"):
+                                  "nested/B.Jpg", "nested/C.jpeg", "roms/base.bin", "roms/a/b/c/d/extra.bin",
+                 "roms/a/b/c/d/" + "Tamagotchi-test-" * 6 + "Fairy.bin",
+                 "roms/a/b/c/d/" + "Tamagotchi-test-" * 6 + "Magic.bin"):
         with (sd / file).open("wb") as f:
             if file.endswith(".bin"):
                 f.truncate(1024 * 1024)
